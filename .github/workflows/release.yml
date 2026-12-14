@@ -91,7 +91,7 @@ jobs:
       - name: Build the plugin
         run: npm run build
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: matrix.zigbuild
         with:
           python-version: '3.12'
