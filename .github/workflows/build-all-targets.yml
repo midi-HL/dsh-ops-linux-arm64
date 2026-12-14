@@ -5,7 +5,7 @@ name: Build all targets
 # PLATFORMS in src/execution/runtime.ts, after the local linux-arm64 patch, is:
 #   win32-x64, linux-x64, linux-arm64, darwin-arm64, darwin-x64
 #
-# Linux targets use musl, matching upstream v0.5.2's release matrix; the aarch64
+# Linux targets use musl, matching the upstream release matrix; the aarch64
 # leg cross-compiles with cargo-zigbuild because the hosted x64 runner has no
 # aarch64 linker. This is the verification workflow; release.yml owns publishing.
 
@@ -38,24 +38,17 @@ jobs:
     env:
       CARGO_BUILD_JOBS: '3'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: ./.github/actions/setup
         with:
-          node-version: '24'
+          cache: 'false'
+          rust-targets: ${{ matrix.triple }}
 
       - uses: actions/setup-python@v5
         if: matrix.zigbuild
         with:
           python-version: '3.12'
-
-      - name: Set up pinned Rust
-        shell: bash
-        run: |
-          rustup toolchain install 1.97.1 --profile minimal
-          rustup default 1.97.1
-          rustup target add "${{ matrix.triple }}"
-          rustc -Vv
 
       - name: Install zig (aarch64 Linux only)
         if: matrix.zigbuild

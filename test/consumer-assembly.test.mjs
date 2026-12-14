@@ -34,7 +34,8 @@ async function host(cwd, services = true) {
   return { ctx, mint, names: agent => scopedToolNames(ctx, agent) }
 }
 const disabledBuiltins = { minimal: { enabled: false, dynamicTools: false }, standard: { enabled: false, dynamicTools: false },
-  ptc: { enabled: false, dynamicTools: false }, cordis: { enabled: false, dynamicTools: false } }
+  ptc: { enabled: false, dynamicTools: false }, 'ops-ptc': { enabled: false, dynamicTools: false },
+  cordis: { enabled: false, dynamicTools: false } }
 
 await test('custom preset settings validate and preserve independent switches through host normalization', () => {
   const raw = { presets: { acme: { files: true, residentTools: true, residentNames: ['stat'], discovery: false, promptPolicy: false } } }
@@ -204,18 +205,18 @@ await test('an existing agent switches to an explicit override and restores the 
   try {
     await ctx.plugin(Bundle, {})
     const agent = await mint()
-    await waitFor(() => names(agent).includes('ops_read_files'))
-    const previous = ctx.get('tools').get('ops_read_files', agent)
+    await waitFor(() => names(agent).includes('ops_inspect_local_file'))
+    const previous = ctx.get('tools').get('ops_inspect_local_file', agent)
     const row = await ctx.plugin(integration({ preset: 'standard', residentNames: ['stat'], discovery: false }))
     await ctx.get('systemPrompt').assemble({ scope: agent, agent })
-    await waitFor(() => names(agent).includes('ops_stat') && !names(agent).includes('ops_read_files'))
-    assert.equal((await previous.execute({ files: [] }, { agent })).status, 'rejected')
+    await waitFor(() => names(agent).includes('ops_stat') && !names(agent).includes('ops_inspect_local_file'))
+    assert.equal((await previous.execute({ path: '.' }, { agent })).status, 'rejected')
     const custom = ctx.get('tools').get('ops_stat', agent)
     await row.dispose()
     await ctx.get('systemPrompt').assemble({ scope: agent, agent })
-    await waitFor(async () => { const step = await prepareStep(ctx, agent); try { const visible = step.assembly.tools.map(t => t.name); return visible.includes('ops_read_files') && !visible.includes('ops_stat') } finally { step.dispose() } })
+    await waitFor(async () => { const step = await prepareStep(ctx, agent); try { const visible = step.assembly.tools.map(t => t.name); return visible.includes('ops_inspect_local_file') && !visible.includes('ops_stat') } finally { step.dispose() } })
     assert.equal((await custom.execute({ path: '.' }, { agent })).status, 'rejected')
-    assert.notEqual(ctx.get('tools').get('ops_read_files', agent), previous)
+    assert.notEqual(ctx.get('tools').get('ops_inspect_local_file', agent), previous)
   } finally { await shutdown(ctx) }
 }))
 report('consumer-assembly')

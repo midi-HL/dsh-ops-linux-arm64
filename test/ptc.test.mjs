@@ -220,6 +220,9 @@ try {
       }) }) }
   } }
   try {
+    ctx.provide('sessionProjections', {
+      async register() { return { stateOf: () => ({ sections: [], complete: false, needsRebuild: false }), dispose() {} } },
+    })
     await ctx.plugin(SystemPrompt, {}); await ctx.plugin(ToolRuntime, {})
   await ctx.plugin(await import('@deepseek-ai/dsh-tool-executor-native'), {})
     let sandboxAvailable = true
@@ -234,7 +237,7 @@ try {
       } })
     })
     const live = []; ctx.provide('agents', { list: () => live })
-    const component = await ctx.plugin(ptc, { binaryPath: file, required: true, alwaysLoaded: ['batch'] })
+    const component = await ctx.plugin(ptc, { binaryPath: file, required: true, alwaysLoaded: ['batch', 'result'] })
     const makeAgent = async (id, presentation, parent) => {
       const agent = { id, session: { id, mode: 'workspace-write', header: { cwd: dir } } }
       const scope = createScope(parent?.ctx ?? ctx, agent); agent.ctx = scope.ctx
@@ -414,7 +417,7 @@ try {
   fs.copyFileSync('package.json',path.join(isolatedPackage,'package.json'))
   const runtimeDir = path.resolve('runtime',`${process.platform}-${process.arch}`)
   fs.cpSync(runtimeDir,path.join(isolatedPackage,'runtime',`${process.platform}-${process.arch}`),{recursive:true})
-  assert.throws(() => resolveWorker({}, {platform:'linux',arch:'arm64'}), /unsupported runtime target/)
+  assert.throws(() => resolveWorker({}, {platform:'linux',arch:'riscv64'}), /unsupported runtime target/)
   assert.throws(() => resolveWorker({}, {platform:'win32',arch:'arm64'}), /unsupported runtime target/)
   assert.throws(() => resolveWorker({}, {platform:'darwin',arch:'riscv64'}), /unsupported runtime target/)
   assert.ok(resolveWorker({}, {packageRoot:isolatedPackage}).startsWith(isolatedPackage))
@@ -434,6 +437,9 @@ try {
   const nonTemp = fs.mkdtempSync(path.join(os.homedir(),'ops-outside-'))
   const externalNonTemp = path.join(nonTemp,'protected.txt'); fs.writeFileSync(externalNonTemp,'keep')
   try {
+    real.provide('sessionProjections', {
+      async register() { return { stateOf: () => ({ sections: [], complete: false, needsRebuild: false }), dispose() {} } },
+    })
     await real.plugin(SystemPrompt, {}); await real.plugin(ToolRuntime, {})
     await real.plugin(await import('@deepseek-ai/dsh-tool-executor-native'), {})
     await real.plugin(Subprocess)
@@ -443,10 +449,12 @@ try {
     agent.ctx = createScope(real, agent).ctx
     await real.plugin(inner => { inner.provide('sandboxPolicy',{resolve:({session} = {})=>({mode:session?.mode ?? agent.session.mode,workspaceRoot:dir,sessionId:session?.id ?? agent.session.id})}) })
     write('real-source','native')
-    await real.plugin(NodePtc, {})
+    // This suite changes the session sandbox policy mid-run; alpha.2 persistent REPLs
+    // correctly refuse that transition, so exercise this policy-specific fixture per-call.
+    await real.plugin(NodePtc, { executionMode: 'per-call' })
     await agent.ctx.plugin({ inject: ['tools', 'systemPrompt'], apply(inner) { selectExecutor(inner, 'ptc') } })
     real.provide('agents', { list: () => [agent] })
-    const sdkComponent = await real.plugin(ptc, { binaryPath: file, required: true, alwaysLoaded: ['batch'] })
+    const sdkComponent = await real.plugin(ptc, { binaryPath: file, required: true, alwaysLoaded: ['batch', 'result'] })
     await real.serial('agent/created', { agent })
     await waitFor(() => real.get('tools').get('ops_result', agent) !== undefined, { what: 'the real PTC SDK result source' })
     assert.ok(real.get('tools').get('ops_result', agent), JSON.stringify(await real.get('systemPrompt').assemble({ scope: agent })))

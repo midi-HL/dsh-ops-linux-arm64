@@ -37,7 +37,7 @@ integration({
 
 `files`, `residentTools`, `shell`, discovery, prompt guidance, official file replacement and host
 PowerShell hiding are independent choices. `residentNames` selects exact Native resident raw names
-(default `inspect_local_file`, `glob`, `grep`, `read_files`, `result`); it can be empty. Turn off
+(default `inspect_local_file`, `glob`, `grep`); it can be empty. Turn off
 `residentTools` to use on-demand file tools only. PTC uses its baseline plus `alwaysLoaded` instead
 of `residentNames`. `enabled: false` records an explicit disabled binding, withdraws capabilities
 and prevents the built-in default for the same id from taking over; diagnostics remain available.
@@ -60,11 +60,14 @@ Explicit keys override the selected profile; `profile` defaults to `native`. Pro
 `required` false, `denyCredentialReads` true, and `allowSystemShellFallback` false.
 `binaryPath` and `bashPath` default to managed resolution and affect only the corresponding runtime.
 `allowedTools` defaults to all loadable APIs when discovery is on, otherwise `[]`;
-`alwaysLoaded` defaults `[]` and must be a subset of the allow-list. Native files publish the five
-resident read/search/pager tools independently of this advanced list. External arrays all default
+`alwaysLoaded` defaults `[]` and must be a subset of the allow-list. Native files publish the three
+resident inspect/glob/grep tools independently of this advanced list; read_files/result use discovery. External arrays all default
 `[]`; disabled wins over allowed, and startup names must be allowed and not disabled.
 `extraGuidance` is Native-only and is rejected in PTC, rather than silently ignored.
 PTC also rejects `denyCredentialReads` overrides (its credential boundary remains enforced).
+A PTC-presentation row additionally accepts `disclosurePolicy` (`'on-demand'` default,
+`'full'` explicit first-round tier, Native-presentation rows reject it) — the same key the
+builtin rows parse.
 `bashPath`, `allowSystemShellFallback` and explicit host-shell hiding intent are retained while
 `shell: false`; they become effective only when Shell is re-enabled.
 
@@ -76,6 +79,10 @@ No configuration changes the host's own presentation or permission policy.
 ## Diagnostics and compatibility
 
 The integration adds `ops_status` for current scoped diagnostics; see [diagnostics](diagnostics.md).
+Diagnostics derive their expected PTC first-round names from the same disclosure plan the
+publication uses, so an API that is selectable but not yet loaded (`result` on the
+on-demand tier, any unselected pool member) is never a publication gap; only genuinely
+missing first-round plan names are.
 The bundled discovery row now serves built-in/headless compositions only. Unknown custom presets
 must explicitly opt in; this intentionally removes the previous accidental global discovery entry.
 Existing component exports remain available with their documented legacy semantics; do not use

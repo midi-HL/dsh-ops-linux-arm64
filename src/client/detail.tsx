@@ -7,10 +7,11 @@
  * renders nothing at all, matching the proposal in issue #462.
  */
 import type { PluginDetailProps } from '../adapter/dsh/types.js'
-import type { RuntimeRemote, RuntimeSnapshot } from '../settings/runtime-contract.js'
+import type { DefaultPresetResult, RuntimeRemote, RuntimeSnapshot } from '../settings/runtime-contract.js'
 import { useEffect, useState } from 'react'
 import { useRuntime } from './runtime.js'
 import { PLAN_KEYS } from './locales.js'
+import { ROW_ID } from './row-schema.js'
 import type { LocaleKey } from './row-schema.js'
 import type { Translator } from './locales.js'
 
@@ -27,7 +28,24 @@ export interface PluginInstaller {
   /** Optional: resolve the spec first, so the preview can name the version. */
   inspect?(spec: string): Promise<unknown>
 }
-import { ROW_ID } from './row-schema.js'
+
+type CompanionStatus = { state: 'unknown' | 'absent' } | { state: 'present'; version?: string }
+
+/** Read the Host's listPlugins response used by both settings views. */
+export function companionStatus(result: unknown): CompanionStatus {
+  const reply = result as { ok?: boolean; value?: unknown } | null | undefined
+  const rows = Array.isArray(result) ? result : reply?.ok === true ? reply.value : undefined
+  if (!Array.isArray(rows)) return { state: 'unknown' }
+  let complete = true
+  for (const row of rows) {
+    // The Loader imports moduleName. Profile authors choose their own entry and patch IDs.
+    if (typeof row?.moduleName !== 'string' || row.moduleName === '') { complete = false; continue }
+    if (row.moduleName === PWSH7 || row.moduleName.startsWith(PWSH7 + '/')) {
+      return { state: 'present', version: typeof row.version === 'string' ? row.version : undefined }
+    }
+  }
+  return { state: complete ? 'absent' : 'unknown' }
+}
 
 /** One labelled fact of the status card. */
 export interface StatusFact { readonly label: string; readonly value: string }
@@ -135,7 +153,49 @@ export function DiagnosticsSection(props: PluginDetailProps & { t: Translator; a
   if (!hasStatus(subject)) return null
   const enabled = subject.kind === 'bundle' ? subject.pkg.enabled : subject.kind === 'row' ? subject.row.enabled : false
   if (!enabled) return null
-  return <RuntimeStatus api={api} t={t} plugins={plugins} />
+  return <><RuntimeStatus api={api} t={t} plugins={plugins} />
+    <DefaultPresetCard api={api} t={t} /></>
+}
+
+/** One stable sentence per action status; a failure keeps the host's own words. */
+function defaultPresetText(value: DefaultPresetResult, t: Translator): string {
+  if (value.status === 'applied') return t('defaultPresetApplied')
+  if (value.status === 'no-update') return t('defaultPresetNoUpdate')
+  if (value.status === 'unavailable') return t('defaultPresetUnavailable')
+  return `${t('defaultPresetFailed')} ${value.message}`
+}
+
+/**
+ * The default preset is one explicit action, not a switch.
+ *
+ * An automatic force could not be told apart from the operator's own choice: it
+ * reappeared after every restart and undid a switch made on the settings page. A
+ * button writes once and reports, so nothing happens while nobody presses it.
+ */
+function DefaultPresetCard({ api, t }: { api: RuntimeRemote; t: Translator }) {
+  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useState<{ ok: boolean; text: string }>()
+  const run = async (): Promise<void> => {
+    setBusy(true); setNote(undefined)
+    try {
+      const answer = await api.applyDefaultPreset()
+      if (!answer.ok) { setNote({ ok: false, text: answer.error.message }); return }
+      const value = answer.value
+      setNote({ ok: value.status === 'applied' || value.status === 'no-update', text: defaultPresetText(value, t) })
+    } catch (error) { setNote({ ok: false, text: error instanceof Error ? error.message : String(error) }) }
+    finally { setBusy(false) }
+  }
+  return <section className="ops-detail" aria-label={t('defaultPresetTitle')}>
+    <div className="ops-status-card">
+      <div className="ops-detail-head"><h3 className="ops-detail-title">{t('defaultPresetTitle')}</h3></div>
+      <p className="ops-field-hint">{t('defaultPresetHint')}</p>
+      <div className="ops-actions">
+        <button type="button" className="ops-small" disabled={busy} onClick={() => { void run() }}>
+          {busy ? t('defaultPresetBusy') : t('defaultPresetAction')}</button>
+      </div>
+      {note !== undefined && <p className={note.ok ? 'ops-note' : 'ops-field-error'} role="status">{note.text}</p>}
+    </div>
+  </section>
 }
 
 function RuntimeStatus({ api, t, plugins }: { api: RuntimeRemote; t: Translator; plugins?: PluginInstaller }) {
@@ -170,19 +230,13 @@ function RuntimeStatus({ api, t, plugins }: { api: RuntimeRemote; t: Translator;
     } catch { setPwshPlan({ reason: t('pwsh7PlanUnknown') }) }
   }
   // The companion plugin's own state: the host's plugin list is the only source.
-  const [companion, setCompanion] = useState<{ state: 'unknown' | 'absent' | 'present'; version?: string }>({ state: 'unknown' })
+  const [companion, setCompanion] = useState<CompanionStatus>({ state: 'unknown' })
   useEffect(() => {
+    setCompanion({ state: 'unknown' })
     if (plugins === undefined) return
     let current = true
-    void plugins.listPlugins().then(result => {
-      if (!current) return
-      const list = Array.isArray(result) ? result
-        : Array.isArray((result as { value?: unknown })?.value) ? (result as { value: unknown[] }).value : undefined
-      // A plugin row carries entryId/moduleName/patchId, not a package `name`.
-      const entry = list?.find(row => typeof row === 'object' && row !== null
-        && ['entryId', 'moduleName', 'patchId'].some(key => typeof (row as Record<string, unknown>)[key] === 'string'
-          && ((row as Record<string, string>)[key]).includes(PWSH7))) as { version?: string } | undefined
-      setCompanion(list === undefined ? { state: 'unknown' } : entry === undefined ? { state: 'absent' } : { state: 'present', version: entry.version })
+    void Promise.resolve().then(() => plugins.listPlugins()).then(result => {
+      if (current) setCompanion(companionStatus(result))
     }).catch(() => { if (current) setCompanion({ state: 'unknown' }) })
     return () => { current = false }
   }, [plugins])
@@ -233,7 +287,8 @@ function RuntimeStatus({ api, t, plugins }: { api: RuntimeRemote; t: Translator;
                   onClick={() => void runtime.preview('remove-bash')}>{t('removeAction')}</button>}</>}</dd></div>}
               <div><dt>{t('pwsh7Plugin')}</dt><dd>{companion.state === 'present'
                 ? `${t('pwsh7Present')}${(companion.version ?? runtime.snapshot?.companion) === undefined ? '' : `（${companion.version ?? runtime.snapshot?.companion}）`}`
-                : <>{t('statusNone')}{plugins !== undefined && <button type="button" className="ops-link ops-row-action"
+                : companion.state === 'unknown' ? t('pwsh7Unknown')
+                : <>{t('pwsh7Absent')}{plugins !== undefined && <button type="button" className="ops-link ops-row-action"
                   aria-label={t('installPwsh7')} onClick={() => void openPwshPlan()}>{t('installAction')}</button>}</>}</dd></div></dl>
             <p className="ops-status-note">{view.note}</p>
           </div>

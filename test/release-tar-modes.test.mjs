@@ -4,13 +4,29 @@ import { gzipSync, gunzipSync } from 'node:zlib'
 import { assert, test, report, withTempDir } from './lib/harness.mjs'
 import { tar, UNIX_WORKERS, fixUnixWorkerModes, checkUnixWorkerModes } from '../scripts/lib/build/tar-modes.js'
 import { packDirectory, writeReleaseRecords } from '../scripts/lib/build/pack.js'
-import { sha256File } from '../scripts/lib/build/util.js'
+import { bundledNpmCli, sha256File } from '../scripts/lib/build/util.js'
 import { stepCheck } from '../scripts/lib/build/check.js'
 import { copyFixtureModules, stageFixtureNiubash } from './lib/niubash-distribution-fixture.mjs'
 import { NIUBASH_PACKAGE_PATH } from '../lib/cli/niubash-payload.js'
 import { pathToFileURL } from 'node:url'
 
-const names = [...UNIX_WORKERS, 'package/runtime/win32-x64/dsh-ops-worker.exe', 'package/docs/中文.txt']
+await test('npm CLI resolver finds the bundled npm under the Node distribution lib tree', () => withTempDir('npm-resolver', root => {
+  const node = path.join(root, 'bin', 'node')
+  const unix = path.join(root, 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  const adjacent = path.join(root, 'bin', 'node_modules', 'npm', 'bin', 'npm-cli.js')
+  const lifecycle = path.join(root, 'custom', 'npm-cli.js')
+  const make = file => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, '') }
+  assert.equal(bundledNpmCli(node, ''), undefined)
+  make(lifecycle)
+  assert.equal(bundledNpmCli(node, lifecycle), lifecycle)
+  make(unix)
+  assert.equal(bundledNpmCli(node, lifecycle), unix)
+  make(adjacent)
+  assert.equal(bundledNpmCli(node, lifecycle), adjacent)
+}))
+
+const workers = [...UNIX_WORKERS, 'package/runtime/win32-x64/dsh-ops-worker.exe']
+const names = [...workers, 'package/docs/中文.txt']
 function archive(file, entries = names.map(name => ({ path: name }))) {
   const blocks = []
   for (const entry of entries) {
@@ -23,8 +39,9 @@ function archive(file, entries = names.map(name => ({ path: name }))) {
   fs.writeFileSync(file, gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)])))
 }
 
-await test('0644 input becomes 0755 only for three Unix workers; every other tar byte survives', () =>
+await test('0644 input becomes 0755 only for Unix workers, including Linux arm64', () =>
   withTempDir('tar-modes', async root => {
+    assert.ok(UNIX_WORKERS.includes('package/runtime/linux-arm64/dsh-ops-worker'))
     const file = path.join(root, 'input.tgz')
     archive(file)
     await assert.rejects(checkUnixWorkerModes(file), /0755/u)
@@ -33,8 +50,8 @@ await test('0644 input becomes 0755 only for three Unix workers; every other tar
     await checkUnixWorkerModes(file)
     const after = gunzipSync(fs.readFileSync(file))
     assert.equal(after.length, before.length)
-    for (let i = 0; i < 3; i++) {
-      const offset = i * 1024
+    for (const index of UNIX_WORKERS.keys()) {
+      const offset = index * 1024
       assert.equal(new tar.Header(after.subarray(offset, offset + 512)).mode, 0o755)
       before.copy(after, offset + 100, offset + 100, offset + 108)
       before.copy(after, offset + 148, offset + 148, offset + 156)
@@ -49,7 +66,7 @@ await test('reject missing targets, duplicates, unknown runtime, traversal, link
   withTempDir('tar-invalid', async root => {
     const entries = names.map(name => ({ path: name }))
     const variants = [entries.slice(1), [...entries, entries[0]],
-      [...entries, { path: 'package/runtime/linux-arm64/dsh-ops-worker' }],
+      [...entries, { path: 'package/runtime/linux-riscv64/dsh-ops-worker' }],
       [...entries, { path: 'package/../escape' }],
       entries.map((e, i) => i === 0 ? { ...e, type: 'SymbolicLink', linkpath: 'elsewhere' } : e)]
     for (const variant of variants) {
@@ -73,7 +90,7 @@ await test('actual npm pack hashes, provenance and SHA256SUMS describe repaired 
     fs.writeFileSync(path.join(stage, 'package.json'), JSON.stringify({name:'dsh-ops',version:'0.0.0',type:'module',files:['runtime','lib']}))
     stageFixtureNiubash(path.join(stage, NIUBASH_PACKAGE_PATH))
     copyFixtureModules(stage)
-    for (const name of names.slice(0, 4)) {
+    for (const name of workers) {
       const file = path.join(stage, name.slice('package/'.length))
       fs.mkdirSync(path.dirname(file), { recursive: true })
       fs.writeFileSync(file, 'worker bytes', {mode:0o644})
@@ -85,9 +102,15 @@ await test('actual npm pack hashes, provenance and SHA256SUMS describe repaired 
     await tar.x({ file: packed.path, cwd: extracted, strict: true })
     const consumer = path.join(extracted, 'package')
     const { verifyNiubashTree } = await import(pathToFileURL(path.join(consumer, 'lib/cli/niubash-payload.js')).href)
-    const { verifiedNiubash } = await import(pathToFileURL(path.join(consumer, 'lib/niubash/runtime.js')).href)
+    const { prepareNiubash, selectNiubash } = await import(pathToFileURL(path.join(consumer, 'lib/niubash/runtime.js')).href)
     const executable = verifyNiubashTree(path.join(consumer, NIUBASH_PACKAGE_PATH))
-    assert.equal(verifiedNiubash(executable).file, executable)
+    assert.equal(selectNiubash(executable), executable, 'selection names the packaged payload')
+    const signal = new AbortController().signal
+    const prepared = await prepareNiubash(executable, '', signal)
+    assert.notEqual(prepared.file, executable, 'the first command prepares a separate runtime without mutating the package')
+    assert.equal(path.basename(path.dirname(path.dirname(prepared.file))), 'niubash-prepared')
+    assert.equal((await prepareNiubash(executable, '', signal)).file, prepared.file, 'later commands reuse the version-keyed runtime')
+    assert.equal(verifyNiubashTree(path.join(consumer, NIUBASH_PACKAGE_PATH)), executable)
     assert.equal(packed.sha256, await sha256File(packed.path))
     assert.equal(packed.bytes, fs.statSync(packed.path).size)
     await writeReleaseRecords({dist, packages:[], plan:{mainTarball:packed.path,

@@ -1,3 +1,5 @@
+> This fork adds a static [Linux ARM64 worker](prebuilt/README.md) to upstream v0.5.7. The upstream overview below describes the original platforms.
+
 <p align="center">
   <img src="docs/assets/readme/dsh-ops-header.svg" alt="dsh-ops header" width="640">
 </p>
@@ -33,10 +35,18 @@ Supported: Windows x64, Linux x64, and macOS 13+ on Apple Silicon or Intel
 > `dsh-ops` row. Commands using `@latest` below select the published package; build and pack this
 > checkout to evaluate the candidate. See the [changelog](docs/CHANGELOG.md).
 
-- The single row enables the four built-in preset consumers: Standard and Cordis publish resident
-  Native file tools, PTC publishes typed APIs, and Minimal has no resident file baseline. Native
-  discovery and typed SDK loading are independently configured. Advanced selections activate in
-  the owning agent's next provider request, never by executing a discovery action.
+- The single row enables the five built-in preset consumers: Standard and Cordis publish resident
+  Native file tools, PTC publishes typed APIs, and Minimal has no resident file baseline. OPS PTC is
+  the fifth enhanced preset, registered by the plugin at runtime (no plugin-manager preset row): it
+  keeps the PTC surface and delivers the English batch-call guidance from `prompts/batching-guidance.md`:
+  one lesson at session start, then short `additionalContexts` notices when a root `run_code` program
+  breaks the `bypass`/`plan`/`shape` shape categories (each latched once per turn), without touching the
+  system prompt and without blocking or rewriting the program. Native discovery and typed SDK loading are
+  independently configured.
+  Advanced selections activate in the owning agent's next provider request, never by executing a
+  discovery action. The default preset is never forced: the row's detail page carries one button that makes OPS (PTC)
+  the default for new sessions, once, and apply, remount and unload leave your own default alone. See
+  [presets](docs/presets.md).
 - The PTC SDK catalogue has 18 APIs: 15 file/document tools, batch, result references and its loader.
   Only the configured resident or selected APIs are exposed. Native and PTC use separate outputs.
 - Discover bounded CSV/TSV, DOCX main-body paragraphs and a restricted PDF text layer. Binary DOC,
@@ -105,7 +115,7 @@ Direct `git+https` installation and unbuilt source checkouts lack the complete r
 
 #### Update
 
-The 0.5 series supports DSH **from 0.2.2-rc.1**, not 0.2.0/0.2.1 or earlier 0.2.2 previews. The DSH adapter remains; integration uses the native 0.2.2 tool-admission and executor APIs. See
+The 0.5 series supports DSH **0.2.2-rc.1 and later 0.2.2 releases**, and is adapted to **0.2.3-alpha.2** (not alpha.1 or the eventual 0.2.3 release). This includes Cordis 4.2 root access and the PTC scoped-REPL output syntax. See
 [host versions and display metadata](docs/usage.md#host-compatibility-and-display-metadata)
 for component icon exports, profile refresh and config/schema checks.
 
@@ -132,7 +142,7 @@ Enable `tui.enabled` on the `dsh-ops` row in dsh-TUI and restart to add the OPS 
 
 - [Third-party preset integration API](docs/integration-api.md) · [External Native providers](docs/external-provider.md) · [Scoped diagnostics](docs/diagnostics.md)
 
-- [Usage](docs/usage.md) · [Troubleshooting](docs/troubleshooting.md) · [Component reference](docs/component-reference.md) · [Configuration reference](docs/configuration-reference.md)
+- [Usage](docs/usage.md) · [Troubleshooting](docs/troubleshooting.md) · [Component reference](docs/component-reference.md) · [Configuration reference](docs/configuration-reference.md) · [Presets](docs/presets.md)
 - [Windows runtime evidence](docs/windows-runtime-evidence.md): payload compatibility, Low integrity, MSYS startup and antivirus/approval diagnostics.
 - [Native PTC](docs/native-ptc.md) · [Manual validation](docs/manual-validation.md)
 - [Contributing](docs/CONTRIBUTING.md) · [Roadmap](docs/roadmap.md) · [Changelog](docs/CHANGELOG.md) · [Provenance](docs/PROVENANCE.md)

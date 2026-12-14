@@ -39,7 +39,7 @@ function fixture(root, targets = PLATFORMS) {
   // Share the immutable real frozen fixture across synthetic worker headers; never fake its hash.
   if (targets.includes('win32-x64')) fs.cpSync(path.join(PACKAGE_ROOT, NIUBASH_PACKAGE_PATH), path.join(root, NIUBASH_PACKAGE_PATH), { recursive: true })
   for (const relative of ['cli/niubash-payload.js', 'cli/niubash-payload-manifest.json', 'niubash/faces.js',
-    'niubash/execution-tree.js', 'niubash/seal.js']) {
+    'niubash/seal.js']) {
     const target = path.join(root, 'lib', relative)
     fs.mkdirSync(path.dirname(target), { recursive: true })
     fs.copyFileSync(path.join(PACKAGE_ROOT, 'lib', relative), target)
@@ -50,7 +50,7 @@ function run(root, name='check-release.mjs', args=[]) {
   const result=spawnSync(process.execPath,[path.join(root,'bin',name),...(name==='native-runtime.mjs'?['check']:[]),'--root',root,...args],{encoding:'utf8'})
   return {status:result.status,out:`${result.stdout}${result.stderr}`}
 }
-await test('all four paired targets and Windows IPC close successfully',async()=>withTempDir('release-all',root=>{
+await test('all five paired targets and Windows IPC close successfully',async()=>withTempDir('release-all',root=>{
   fixture(root); const result=run(root); assert.equal(result.status,0,result.out); assert.match(result.out,/Release closure OK/)
 }))
 await test('an Intel-only staged closure validates its Mach-O worker and receipt (#371)',async()=>withTempDir('release-intel',root=>{
@@ -58,6 +58,20 @@ await test('an Intel-only staged closure validates its Mach-O worker and receipt
   const result=run(root,'native-runtime.mjs',['--platform','darwin-x64'])
   assert.equal(result.status,0,result.out)
   assert.match(result.out,/darwin-x64/)
+}))
+await test('Linux arm64 rejects an x64 ELF even with a matching digest', () => withTempDir('release-arm64', root => {
+  fixture(root, ['linux-arm64'])
+  const check = () => run(root, 'native-runtime.mjs', ['--platform', 'linux-arm64'])
+  assert.equal(check().status, 0)
+  const directory = path.join(root, 'runtime/linux-arm64')
+  const receiptPath = path.join(directory, 'provenance.json')
+  const receipt = JSON.parse(fs.readFileSync(receiptPath, 'utf8'))
+  const bytes = header('linux-x64')
+  fs.writeFileSync(path.join(directory, receipt.executable), bytes)
+  fs.writeFileSync(receiptPath, JSON.stringify({ ...receipt, sha256: hash(bytes) }))
+  const result = check()
+  assert.notEqual(result.status, 0)
+  assert.match(result.out, /Wrong ELF architecture: linux-arm64/)
 }))
 await test('each missing target fails strict release while staged source checks remain local',async()=>withTempDir('release-missing',root=>{
   fixture(root,['linux-x64']); assert.equal(run(root,'native-runtime.mjs',['--staged']).status,0)

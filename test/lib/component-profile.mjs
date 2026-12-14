@@ -12,13 +12,16 @@ export function componentProfile(label, bundleText, patches = []) {
   fs.mkdirSync(packageDir, { recursive: true }); fs.mkdirSync(install, { recursive: true })
   fs.copyFileSync(path.join(PACKAGE_ROOT, 'package.json'), path.join(packageDir, 'package.json'))
   fs.symlinkSync(path.join(PACKAGE_ROOT, 'lib'), path.join(packageDir, 'lib'), process.platform === 'win32' ? 'junction' : 'dir')
+  // The plugin registers the ops-ptc preset from its shipped fragment at runtime,
+  // resolving `presets/` beside the installed `lib/`: mirror the shipped directory.
+  fs.cpSync(path.join(PACKAGE_ROOT, 'presets'), path.join(packageDir, 'presets'), { recursive: true })
   const bundlePath = path.join(packageDir, 'cordis.patch.yml')
   fs.writeFileSync(bundlePath, bundleText)
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'fixture-profile', private: true, dsh: { profile: { bundles: ['dsh-ops'] } } }))
   const patchPath = path.join(dir, 'cordis.patch.yml'), baseFile = path.join(dir, 'cordis.yml')
   fs.writeFileSync(patchPath, JSON.stringify(patches)); fs.writeFileSync(baseFile, '[]\n')
   const installAnchor = path.join(install, 'package.json'); fs.writeFileSync(installAnchor, '{"name":"fixture-installation"}')
-  const profile = { home, dir, patchPath, installAnchor, overlays: [], startedBundles: ['dsh-ops'] }
+  const profile = { name: 'fixture', home, dir, patchPath, installAnchor, cwd: dir, overlayPaths: [], startedBundles: ['dsh-ops'], telemetryDisabledEnv: undefined }
   return { profile, bundlePath, baseFile, async boot(platform = process.platform) {
     const { ctx } = await bootHost()
     // A public Context value lets the real Loader evaluate the platform expression

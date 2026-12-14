@@ -1,36 +1,50 @@
-import { selectExecutor, executeCall, prepareStep } from './lib/executor.mjs'
+import { selectExecutor, executeCall } from './lib/executor.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import Sessions from '@deepseek-ai/dsh-session'
+import Projections from '@deepseek-ai/dsh-session-projection'
+import Policy, { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
+import Prompt from '@deepseek-ai/dsh-system-prompt'
+import Tools from '@deepseek-ai/dsh-tools'
+import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native'
 import Sandbox from '@deepseek-ai/dsh-sandbox-local'
 import Subprocess from '@deepseek-ai/dsh-subprocess-local'
 import NodePtc from '@deepseek-ai/dsh-ptc-runtime-node'
 import FileSystem from '@deepseek-ai/dsh-fs-local'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { assert, test, report, skipSuite, scenarioDir, waitFor } from './lib/harness.mjs'
-import { bootHost, shutdown } from './lib/host.mjs'
-import { verifiedNiubash } from '../lib/niubash/runtime.js'
+import { shutdown, workingDirectoryOver } from './lib/host.mjs'
+import { niubashPreparedRoot } from '../lib/niubash/runtime.js'
+import { verifyNiubashTree } from '../lib/cli/niubash-payload.js'
+import { reclaimPreparedNiubash } from '../lib/niubash/prepared-cache.js'
 import { resolveShells } from '../lib/shells/resolve.js'
 import { pathToFileURL } from 'node:url'
 const consumerRoot = process.env.DSH_OPS_NIUBASH_CONSUMER
 const moduleAt = relative => import(consumerRoot ? pathToFileURL(path.join(consumerRoot, relative)).href : new URL(`../${relative}`, import.meta.url).href)
 const { mountSessionBash } = await moduleAt('lib/session-shells.js')
 const { startSessionBash } = await moduleAt('lib/shells/session-execution.js')
-const { DEFAULT_BASH_TIMEOUT_MS } = await moduleAt('lib/shells/constants.js')
 
 // Opt-in upstream fixture, never a developer profile or installer. The exact full-tree pin is
 // still enforced; this variable cannot bless alternate bytes. CI can supply its frozen artifact.
 const file = consumerRoot ? path.join(consumerRoot, 'runtime/win32-x64/niubash/niu.exe') : process.env.DSH_OPS_TEST_NIUBASH
 if (process.platform !== 'win32' || !file) skipSuite('niubash-security-host', 'requires Windows x64 and DSH_OPS_TEST_NIUBASH pointing at the complete frozen v1.5.0 payload')
-verifiedNiubash(file)
+verifyNiubashTree(path.dirname(file))
 const root = scenarioDir('niu-host-中文'), outside = scenarioDir('niu-outside')
 const bash = consumerRoot ? resolveShells({}, { bundleRoot: consumerRoot }).bash : resolveShells({ bashPath: file }).bash
 assert.equal(bash.available, true, bash.detail)
-const { ctx } = await bootHost({ withWorkingDirectory: true })
-const agent = { id: 'niu-security', session: { id: 'niu-security', mode: 'workspace-write', header: { cwd: root }, append() { return Promise.resolve() }, read() { return [] } } }
+// Selection names the payload; the first command prepares this version-keyed copy.
+const preparedFile = path.join(niubashPreparedRoot(), 'niu.exe')
+const ctx = new Context()
+ctx.logger.level = 0
+ctx.provide('workingDirectory', workingDirectoryOver(root))
+for (const plugin of [Sessions, Projections, Prompt, Tools, NativeExecutor]) await ctx.plugin(plugin, {})
+await ctx.plugin(Policy, { mode: 'workspace-write', workspaceRoot: root })
+const agent = { id: 'niu-security', session: ctx.sessions.create('niu-security', { meta: { cwd: root } }) }
+const setMode = mode => setSandboxMode(agent.session, mode)
 agent.ctx = createScope(ctx, agent).ctx
 await ctx.plugin(Subprocess)
 await ctx.plugin(Sandbox, {})
-await ctx.plugin(inner => inner.provide('sandboxPolicy', { defaultMode: 'workspace-write', resolve: (input) => ({ mode: input?.session?.mode ?? agent.session.mode, workspaceRoot: root, sessionId: input?.session?.id ?? agent.session.id }) }))
 await ctx.plugin({ inject: ['tools', 'systemPrompt'], apply(inner) { mountSessionBash(inner, { publishBashTool: true }, { bash }) } })
 await ctx.serial('agent/created', { agent })
 await waitFor(() => ctx.get('tools').get('ops_bash', agent), { what: 'Niubash tool publication' })
@@ -47,22 +61,34 @@ const node = code => {
 }
 const ok = value => { assert.equal(value.exitCode, 0, JSON.stringify(value)); assert.equal(value.status, 'completed', JSON.stringify(value)); return value }
 try {
-  await test('the execution root parent honours DSH_OPS_EXEC_ROOT', async () => {
-    const configured = path.join(root, 'exec-root')
+  await test('deprecated execution-root configuration creates no per-call trees', async () => {
+    const configured = path.join(root, 'exec-root-sentinel')
+    fs.mkdirSync(configured)
     const previous = process.env.DSH_OPS_EXEC_ROOT
     process.env.DSH_OPS_EXEC_ROOT = configured
     try {
-      const value = ok(await call(node("const fs=require('fs'),path=require('path');const instance=path.dirname(process.env.NIU_ROOT);const receipt=JSON.parse(fs.readFileSync(path.join(instance,'execution-provenance.json'),'utf8'));const image=fs.statSync(path.join(instance,'niu.exe'));process.stdout.write(JSON.stringify({instance,receipt:receipt.mode,nlink:image.nlink}))")))
-      const data = JSON.parse(value.stdout.text)
-      const instance = data.instance
-      assert.match(path.basename(instance), /^dsh-ops-niu-exec-/u)
-      assert.equal(fs.realpathSync.native(path.dirname(instance)), fs.realpathSync.native(configured))
-      // A root below the workspace is inside the tree the host sandbox labels Low;
-      // sharing the payload's inodes would export that label onto the payload and
-      // make every later image, full access included, run at Low integrity.
-      assert.equal(data.receipt, 'copy', 'an execution root below the workspace clones by copy')
-      assert.equal(data.nlink, 1, 'the workspace-rooted clone does not share the payload inode')
-      assert.equal(fs.existsSync(instance), false, 'the execution tree is disposed')
+      const command = node("process.stdout.write(process.env.NIU_ROOT)")
+      const otherPin = path.join(path.dirname(path.dirname(preparedFile)), '0'.repeat(64))
+      const otherStage = `${otherPin}.stage-live`
+      // Host A's first command prepares H1; preparation is lazy, so selection alone leaves nothing to retire.
+      ok(await call('true'))
+      assert.ok(fs.existsSync(preparedFile), 'the first command prepared H1')
+      fs.mkdirSync(otherPin)
+      fs.writeFileSync(path.join(otherPin, 'keep'), 'host B')
+      // Host B's successful H2 selection retires H1 between host A's commands.
+      reclaimPreparedNiubash(otherPin)
+      fs.mkdirSync(otherStage)
+      assert.equal(fs.existsSync(preparedFile), false, 'host B retired the selected H1 tree')
+      const first = ok(await call(command)).stdout.text
+      assert.ok(fs.existsSync(preparedFile), 'host A recovered H1 from its selected source before spawn')
+      assert.equal(fs.readFileSync(path.join(otherPin, 'keep'), 'utf8'), 'host B', 'per-call recovery does not retire H2')
+      assert.ok(fs.existsSync(otherStage), 'per-call recovery does not touch another pin being built')
+      const second = ok(await call(command)).stdout.text
+      assert.equal(first, second, 'consecutive calls reuse the prepared runtime')
+      const concurrent = await Promise.all([call(command), call(command)])
+      assert.deepEqual(concurrent.map(value => ok(value).stdout.text), [first, first], 'concurrent calls execute the same prepared payload, not private trees')
+      assert.equal(fs.realpathSync.native(first), fs.realpathSync.native(path.join(path.dirname(preparedFile), 'winuxcmd')))
+      assert.deepEqual(fs.readdirSync(configured), [], 'deprecated root is not used for new execution trees')
     } finally {
       if (previous === undefined) delete process.env.DSH_OPS_EXEC_ROOT
       else process.env.DSH_OPS_EXEC_ROOT = previous
@@ -73,14 +99,14 @@ try {
     assert.equal(value.stdout.text, '牛pipeEOF=1'); assert.equal(value.sandbox.mode, 'workspace-write'); assert.equal(value.sandbox.enforcement, 'partial')
     fs.writeFileSync(path.join(root, '脚本 file.sh'), "printf 'SCRIPT中文'\n")
     assert.equal(ok(await call(undefined, { script_path: path.join(root, '脚本 file.sh') })).stdout.text, 'SCRIPT中文')
-    const native = ok(await call(node("const fs=require('fs'),path=require('path');const base=path.dirname(process.env.NIU_ROOT);const receipt=JSON.parse(fs.readFileSync(path.join(base,'execution-provenance.json'),'utf8'));const cat=fs.statSync(path.join(process.env.NIU_ROOT,'usr/bin/cat.exe'));process.stdout.write(JSON.stringify({cwd:process.cwd(),root:process.env.NIU_ROOT,mode:receipt.mode,seal:receipt.seal,writeBits:cat.mode & 0o222,nlink:cat.nlink}));")))
+    const native = ok(await call(node("process.stdout.write(JSON.stringify({cwd:process.cwd(),root:process.env.NIU_ROOT}))")))
     const data = JSON.parse(native.stdout.text)
-    assert.equal(fs.realpathSync.native(data.cwd), fs.realpathSync.native(root)); assert.notEqual(data.root, path.dirname(file)); assert.equal(path.basename(data.root), 'winuxcmd'); assert.match(path.basename(path.dirname(data.root)), /^dsh-ops-niu-exec-/); assert.equal(fs.existsSync(data.root), false, 'execution copy disposed after settlement')
-    assert.ok(data.mode === 'hardlink' || data.mode === 'copy', JSON.stringify(data))
-    assert.equal(data.seal === 'readonly+acl' || data.seal === 'readonly', true, JSON.stringify(data))
-    assert.equal(data.writeBits, 0, 'the payload is sealed read-only while the command runs')
-    if (data.mode === 'hardlink') assert.ok(data.nlink >= 2, JSON.stringify(data))
-    else assert.equal(data.nlink, 1, JSON.stringify(data))
+    assert.equal(fs.realpathSync.native(data.cwd), fs.realpathSync.native(root))
+    assert.notEqual(data.root, path.join(path.dirname(file), 'winuxcmd'))
+    assert.equal(path.basename(data.root), 'winuxcmd')
+    assert.match(path.basename(path.dirname(data.root)), /^[a-f0-9]{64}$/u)
+    assert.equal(path.basename(path.dirname(path.dirname(data.root))), 'niubash-prepared')
+    assert.equal(fs.existsSync(data.root), true, 'prepared runtime survives settlement')
   })
   await test('workspace in/out and read-only effects are confined for shell and native child', async () => {
     ok(await call('printf allowed > allowed.txt'))
@@ -91,23 +117,43 @@ try {
     }
     assert.equal(fs.existsSync(path.join(outside, 'forbidden.txt')), false)
     assert.equal(fs.existsSync(path.join(outside, 'native-forbidden.txt')), false)
-    agent.session.mode = 'read-only'
+    setMode('read-only')
     const denied = await call('printf denied > read-only.txt')
     assert.equal(denied.timedOut, false, JSON.stringify(denied)); assert.notEqual(denied.exitCode, 0, JSON.stringify(denied)); assert.equal(fs.existsSync(path.join(root, 'read-only.txt')), false)
     const native = await call(node("require('fs').writeFileSync('native-read-only.txt','bad')"))
     assert.equal(native.timedOut, false, JSON.stringify(native)); assert.notEqual(native.exitCode, 0, JSON.stringify(native)); assert.equal(fs.existsSync(path.join(root, 'native-read-only.txt')), false)
-    agent.session.mode = 'workspace-write'
+    setMode('workspace-write')
     ok(await call('printf restored > restored.txt'))
   })
-  await test('two consecutive read-only and workspace-write calls preserve immutable source', async () => {
+  await test('consecutive and concurrent confined calls preserve prepared payload size and mtime', async () => {
+    const snapshot = directory => {
+      const entries = []
+      const visit = base => {
+        for (const item of fs.readdirSync(base, { withFileTypes: true })) {
+          const target = path.join(base, item.name)
+          if (item.isDirectory()) visit(target)
+          else {
+            const stat = fs.statSync(target)
+            entries.push([path.relative(directory, target), stat.size, stat.mtimeMs])
+          }
+        }
+      }
+      visit(directory)
+      return entries.sort((a, b) => a[0].localeCompare(b[0]))
+    }
+    ok(await call('true'))
+    const prepared = path.dirname(preparedFile)
+    const sourceBefore = snapshot(path.dirname(file))
+    const preparedBefore = snapshot(prepared)
     for (const mode of ['read-only', 'workspace-write']) {
-      agent.session.mode = mode
+      setMode(mode)
       for (let n = 0; n < 2; n++) assert.equal(ok(await call('printf repeated')).stdout.text, 'repeated')
-      const baselineLinks = fs.statSync(file).nlink
       const parallel = await Promise.all([call('printf parallel-one'), call('printf parallel-two')])
       assert.deepEqual(parallel.map(value => ok(value).stdout.text), ['parallel-one', 'parallel-two'])
       // Session identity must not create an implicit recovery boundary.
-      const siblingAgent = { ...agent, session: { ...agent.session, id: 'niu-sibling' } }
+      const siblingSession = ctx.sessions.create(undefined, { meta: { cwd: root } })
+      setSandboxMode(siblingSession, mode)
+      const siblingAgent = { ...agent, session: siblingSession }
       siblingAgent.ctx = createScope(ctx, siblingAgent).ctx
       await ctx.serial('agent/created', { agent: siblingAgent })
       await waitFor(() => ctx.get('tools').get('ops_bash', siblingAgent), { what: 'sibling Bash publication' })
@@ -115,26 +161,26 @@ try {
       const crossSession = await Promise.all([call('printf original'), siblingTool.execute({ description: 'Verify concurrent session',
         command: 'printf sibling', workdir: root }, { agent: siblingAgent, signal: new AbortController().signal })])
       assert.deepEqual(crossSession.map(value => ok(value).stdout.text), ['original', 'sibling'])
-      assert.equal(fs.statSync(file).nlink, baselineLinks, 'settled calls do not accumulate shared links')
-      verifiedNiubash(file)
+      assert.deepEqual(snapshot(prepared), preparedBefore, `${mode}: prepared payload is unchanged`)
+      assert.deepEqual(snapshot(path.dirname(file)), sourceBefore, `${mode}: source is unchanged`)
     }
-    agent.session.mode = 'workspace-write'
+    setMode('workspace-write')
   })
-  await test('restricted native children cannot modify the source or their execution payload', async () => {
+  await test('restricted native children cannot modify the source or the prepared payload', async () => {
     for (const mode of ['read-only', 'workspace-write']) {
-      agent.session.mode = mode
-      for (const target of ['source', 'execution']) {
+      setMode(mode)
+      for (const target of ['source', 'prepared']) {
         const command = node(`const fs=require('fs'),path=require('path');const file=${target === 'source' ? 'JSON_SOURCE' : "path.join(process.env.NIU_ROOT,'usr/bin/cat.exe')"};try{fs.appendFileSync(file,'BAD');process.stdout.write('MUTATED')}catch(e){process.stdout.write('DENIED')}`.replace('JSON_SOURCE', JSON.stringify(path.join(path.dirname(file), 'niu.exe'))))
         assert.equal(ok(await call(command)).stdout.text, 'DENIED', `${mode} ${target}`)
       }
-      verifiedNiubash(file)
+      verifyNiubashTree(path.dirname(file))
     }
-    agent.session.mode = 'workspace-write'
+    setMode('workspace-write')
   })
-  await test('external cat and awk resolve inside the fresh production execution payload', async () => {
+  await test('external cat and awk resolve inside the reusable prepared payload', async () => {
     const resolved = JSON.parse(ok(await call(node(`const fs=require('fs'),path=require('path');const find=name=>process.env.PATH.split(path.delimiter).map(dir=>path.join(dir,name+'.exe')).find(file=>fs.existsSync(file));process.stdout.write(JSON.stringify({cat:find('cat'),awk:find('awk')}))`))).stdout.text)
-    assert.match(resolved.cat, /dsh-ops-niu-exec-.*winuxcmd.*cat/i)
-    assert.match(resolved.awk, /dsh-ops-niu-exec-.*winuxcmd.*awk/i)
+    assert.match(resolved.cat, /niubash-prepared.*winuxcmd.*cat/i)
+    assert.match(resolved.awk, /niubash-prepared.*winuxcmd.*awk/i)
     // Explicit external invocation bypasses the rubash builtin without introducing a
     // nested synchronous Node launcher (which has its own host sandbox constraints).
     const value = ok(await call('printf EXTERNAL_CAT | "$NIU_ROOT/usr/bin/cat.exe"'))
@@ -152,27 +198,30 @@ try {
   })
   await test('host timeout and cancellation kill native descendants, not just niu.exe', async () => {
     for (const cancel of [false, true]) {
-      agent.session.mode = cancel ? 'workspace-write' : 'danger-full-access'
+      setMode(cancel ? 'workspace-write' : 'danger-full-access')
       const marker = path.join(root, cancel ? 'cancel-child.txt' : 'timeout-child.txt')
       const ready = path.join(root, cancel ? 'cancel-ready.txt' : 'timeout-ready.txt')
       const controller = new AbortController()
-      // The deadline includes full verified staging. Schedule the timeout marker
-      // past that absolute deadline so variable preparation cannot make it fire early.
-      const deadline = Date.now() + DEFAULT_BASH_TIMEOUT_MS
-      const markerDelay = cancel ? '30000' : `Math.max(0, ${deadline + 2000} - Date.now())`
-      const command = node(`const fs=require('fs');fs.writeFileSync(${JSON.stringify(ready)},'ready');setTimeout(()=>fs.writeFileSync(${JSON.stringify(marker)},'escaped'),${markerDelay});setInterval(()=>{},1000)`)
-      const pending = call(command, { timeoutMs: DEFAULT_BASH_TIMEOUT_MS }, controller.signal)
-      if (cancel) { await waitFor(() => fs.existsSync(ready), { what: 'native child readiness', timeoutMs: DEFAULT_BASH_TIMEOUT_MS }); controller.abort(new Error('security test cancellation')) }
+      const timeoutMs = 5000
+      const deadline = Date.now() + timeoutMs
+      let markerAt = deadline + 2000
+      const command = node(`const fs=require('fs');const at=${cancel ? 'Date.now()+2000' : markerAt};fs.writeFileSync(${JSON.stringify(ready)},String(at));setTimeout(()=>fs.writeFileSync(${JSON.stringify(marker)},'escaped'),Math.max(0,at-Date.now()));setInterval(()=>{},1000)`)
+      const pending = call(command, { timeoutMs }, controller.signal)
+      if (cancel) {
+        await waitFor(() => fs.existsSync(ready), { what: 'native child readiness', timeoutMs })
+        markerAt = Number(fs.readFileSync(ready, 'utf8'))
+        controller.abort(new Error('security test cancellation'))
+      }
       const value = await pending
       assert.equal(cancel ? value.cancelled : value.timedOut, true, JSON.stringify(value))
       assert.equal(fs.existsSync(ready), true, 'child actually started')
-      await new Promise(resolve => setTimeout(resolve, cancel ? 30200 : Math.max(0, deadline + 2200 - Date.now())))
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, markerAt + 200 - Date.now())))
       assert.equal(fs.existsSync(marker), false, 'no live child remains after host Job termination')
     }
-    agent.session.mode = 'workspace-write'
+    setMode('workspace-write')
   })
   await test('sandbox failures and authority changes during confinement fail before host spawn', async () => {
-    agent.session.mode = 'workspace-write'
+    setMode('workspace-write')
     for (const changed of [false, true]) {
       let spawns = 0
       const policy = ctx.get('sandboxPolicy').resolve({ session: agent.session })
@@ -180,7 +229,7 @@ try {
         if (name === 'subprocess') return { spawn() { spawns++; throw new Error('must not spawn') } }
         if (name === 'sandbox') return { async confine(argv) {
           if (!changed) throw new Error('SANDBOX_UNAVAILABLE: test provider failed')
-          agent.session.mode = 'read-only'
+          setMode('read-only')
           return { argv, enforcement: 'partial' }
         } }
         return ctx.get(name)
@@ -191,30 +240,34 @@ try {
       assert.match(value.error, changed ? /AUTHORITY_CHANGED/ : /EXECUTOR_UNAVAILABLE/)
       if (!changed) assert.equal(value.sandbox.runnerFailed, true)
       assert.equal(spawns, 0)
-      agent.session.mode = 'workspace-write'
+      setMode('workspace-write')
     }
   })
   await test('Native and PTC projections use the same live session policy', async () => {
     await ctx.plugin(FileSystem, {})
     await ctx.plugin(NodePtc, {})
     await agent.ctx.plugin({ inject: ['tools', 'systemPrompt'], apply(inner) { selectExecutor(inner, 'ptc') } })
-    const ptc = async (command, workdir = root) => {
+    const runPtc = async code => {
       const result = await executeCall(ctx, { name: 'run_code', callId: 'niu-ptc', agent, signal: new AbortController().signal,
-        arguments: { description: 'Verify Niubash PTC authority', code: `return await tools.ops_bash(${JSON.stringify({ description: 'Verify PTC confinement', command, workdir })});` } })
+        arguments: { description: 'Verify Niubash PTC authority', code } })
       assert.notEqual(result.isError, true, JSON.stringify(result)); return result.value.result
     }
+    const ptc = (command, workdir = root) => runPtc(`return await tools.ops_bash(${JSON.stringify({ description: 'Verify PTC confinement', command, workdir })});`)
     assert.equal(ok(await ptc("printf 'PTC_OK' | cat")).stdout.text, 'PTC_OK')
     const value = await ptc('printf blocked > ptc-outside.txt', outside)
     assert.equal(value.timedOut, false, JSON.stringify(value)); assert.notEqual(value.exitCode, 0, JSON.stringify(value)); assert.equal(fs.existsSync(path.join(outside, 'ptc-outside.txt')), false)
-    agent.session.mode = 'read-only'
+    assert.equal(await runPtc('globalThis.niuFixtureSentinel = 42; return 42'), 42)
+    assert.equal(await runPtc('return globalThis.niuFixtureSentinel ?? null'), 42, 'fixture uses retained PTC state')
+    setMode('read-only')
+    assert.equal(await runPtc('return globalThis.niuFixtureSentinel ?? null'), null, 'mode change discarded retained PTC state')
     const denied = await ptc('printf blocked > ptc-readonly.txt')
     assert.equal(denied.timedOut, false, JSON.stringify(denied)); assert.notEqual(denied.exitCode, 0, JSON.stringify(denied)); assert.equal(fs.existsSync(path.join(root, 'ptc-readonly.txt')), false)
-    agent.session.mode = 'danger-full-access'
+    setMode('danger-full-access')
     ok(await call('printf full > full.txt', { workdir: outside }))
     assert.equal(fs.readFileSync(path.join(outside, 'full.txt'), 'utf8'), 'full')
   })
   await test('the real frozen payload remains byte-identical after execution', async () => {
-    verifiedNiubash(file); assert.equal(fs.existsSync(path.join(path.dirname(file), 'winuxcmd/dev')), false)
+    verifyNiubashTree(path.dirname(file)); assert.equal(fs.existsSync(path.join(path.dirname(file), 'winuxcmd/dev')), false)
   })
 } finally { await shutdown(ctx) }
 report('niubash-security-host')

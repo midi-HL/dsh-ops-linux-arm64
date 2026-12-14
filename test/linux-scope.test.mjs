@@ -87,6 +87,16 @@ function stageRuntime(root, { target, bytes = Buffer.from('synthetic worker byte
   return { worker, receipt: receiptPath }
 }
 
+await test('Linux arm64 resolves its packaged worker and checks its receipt', () =>
+  withTempDir('linux-scope-arm64', packageRoot => {
+    stagePackage(packageRoot)
+    const staged = stageRuntime(packageRoot, { target: 'linux-arm64' })
+    const resolve = () => resolveWorker({}, { packageRoot, platform: 'linux', arch: 'arm64', env: {} })
+    assert.equal(resolve(), staged.worker)
+    fs.appendFileSync(staged.worker, 'tampered')
+    assert.throws(resolve, /provenance mismatch/)
+  }))
+
 await test('every foreign target is refused by name, naming the supported set', async () => {
   for (const target of ['win32-arm64', 'linux-riscv64', 'openharmony-arm64', 'darwin-riscv64']) {
     const [platform, arch] = target.split('-')

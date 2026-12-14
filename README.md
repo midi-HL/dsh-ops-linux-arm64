@@ -1,6 +1,6 @@
-> **本仓库是 [dsh-ops](https://github.com/T-Auto/dsh-ops) 上游 v0.5.2 的 Linux ARM64 适配分支。**
+> **本仓库是 [dsh-ops](https://github.com/T-Auto/dsh-ops) 上游 v0.5.7 的 Linux ARM64 适配分支。**
 > 完整差异与说明见 [README.arm64.md](README.arm64.md)、[docs/UPSTREAM.md](docs/UPSTREAM.md)。
-> 纯净上游基线是 tag `upstream-v0.5.2`；下方内容保持上游原文，不代表本仓库新增支持矩阵。
+> 纯净上游基线是 tag `v0.5.7`；下方内容保持上游原文，不代表本仓库新增支持矩阵。
 
 <p align="center">
   <img src="docs/assets/readme/dsh-ops-header.svg" alt="dsh-ops 表头" width="640">
@@ -26,12 +26,14 @@
 
 以提高token效率为目的，提供新增的ops系列工具并隐藏部分官方工具为方案的插件，低改动面，低侵入性，与其他插件广泛兼容。
 
-- Bash 与宿主 Shell 隐藏独立配置；Windows 可用 ops_bash 替代 pwsh，也可保留官方 Shell。
-- Native/PTC 消费者预设发布共享的有界工具面；Bash 由单行开关控制，关闭替换时原版工具保持可用。
-- 启用 DSH 预留的 `tools_addition` 动态工具加载，并提供渐进式纰漏的工具，作为高级功能（如pdf、word读取、超多文件批量修改）的加载平台，大大减少常见特定场景的token消耗量，且不会导致系统提示词膨胀
-- 为 Native 模式提供返回紧凑、带行号和更好错误回馈的工具以遏制报错循环，减少调用轮次
-- 为 PTC 模式提供一些返回结构化 JSON 值的工具以降低 ai 在 ptc 模式下编写 TypeScript 代码的token总量和心智负担
+- 在windows平台下：
+  - 提供bash工具并隐藏pwsh工具，均可配置。本插件包随插件包提供约100mb的niubash荷载，比300mb的git bash轻量60%，比1G的wsl轻量90%，并有约10%的性能与运行时间收益；同时可选使用本机gitbash或wsl
+- 在windows，linux，mac下：
+  - 提供一系列常驻高级工具，大约增加约1000token的系统提示词，可关闭。高级工具会使用 [Tranquillitatis-Lab/ops-ga](https://github.com/Tranquillitatis-Lab/ops-ga) ，以及其他方案进行持续优化，并跟进最新的模型进展
+  - 提供缓存友好的动态工具加载框架，可以按需加载面向具体场景的高级专项工具，可关闭
+  - 提供一个包含教师模型轨迹的预设，让AI学会单次调用多个工具以减少任务完成需要的轮数
 - PTC SDK 目录包含 18 个 API：15 个文件/文档工具，加批处理、结果引用和加载器。
+- 可与 [Tranquillitatis-Lab/dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact) 搭配使用。两个插件都属于独立乘区，和上下文管理/记忆框架/上下文压缩/提示词注入等token节省方案乘算叠加
 
 <p align="center">
   <img src="https://github.com/user-attachments/assets/8238e4cd-61aa-4740-83bf-3aa6dd61291b" height="300" alt="dsh token 效率">
@@ -44,7 +46,7 @@
 
 ## 安装、更新、卸载
 
-> 本分支候选的 Windows 默认载荷为完整 Niubash 1.5.0，随 `dsh-ops` 主包管理，不再默认下载 Git Bash 可选包。所有 npm、市场和 CLI 更新入口的二进制位置与清理边界见[升级与卸载](docs/升级与卸载.md#二进制位置与更新清理)。`@latest` 仍指已发布版本，不代表此 PR 已发布。
+> 所有 npm、市场和 CLI 更新入口的二进制位置与清理边界见[升级与卸载](docs/升级与卸载.md#二进制位置与更新清理)。
 
 ### 官方插件市场
 
@@ -53,8 +55,6 @@
 当然，如果你确定可以连接 npm 官方源那就选择官方源，如果你不确定那就按教程操作。
 
 ![在插件市场中选择自定义地址并填入华为云 npm 镜像](docs/assets/marketplace-huaweicloud-mirror.png)
-
-
 
 ### npm 一键安装
 
@@ -87,7 +87,7 @@ dsh plugin --profile dsh-tui add dsh-ops
 
 #### 更新方法
 
-宿主支持从 DSH **0.2.2-rc.1** 起；0.5 系列不再支持 0.2.0/0.2.1 或更早的 0.2.2 预览版。保留 DSH adapter 结构，按 0.2.2 原生工具准入和执行器接口接入。
+宿主支持 DSH **0.2.2-rc.1 及之后的 0.2.2 版本**，并已适配 **0.2.3-alpha.2**（不含 alpha.1 或 0.2.3 正式版）。适配包含 Cordis 4.2 root 访问以及 PTC scoped-repl 输出语法；详见双语宿主集成说明。
 组件图标导出、profile 刷新及配置/schema 检查见
 [宿主兼容范围与展示元数据](docs/使用指南.md#宿主兼容范围与展示元数据)。
 
@@ -116,7 +116,7 @@ npx --yes dsh-ops@latest uninstall --profile desktop
 
 - [第三方预设集成接口](docs/集成接口.md) · [外部 Native 提供者](docs/外部工具提供者.md) · [作用域诊断](docs/集成诊断.md)
 
-- [使用指南](docs/使用指南.md) · [常见问题](docs/常见问题.md) · [组件参考](docs/组件参考.md) · [配置参考](docs/配置参考.md)
+- [使用指南](docs/使用指南.md) · [常见问题](docs/常见问题.md) · [组件参考](docs/组件参考.md) · [配置参考](docs/配置参考.md) · [预设与默认模式](docs/预设与默认模式.md)
 - [Windows 运行时证据](docs/windows-runtime-evidence.zh.md)：载荷兼容、Low 完整性、MSYS 启动及杀软/审批排查。
 - [PTC 设计与使用](docs/native-ptc.md) · [手动验证](docs/手动验收.md)
 - [贡献指南](docs/贡献指南.md) · [路线图](docs/路线图.md) · [变更日志](docs/CHANGELOG.md) · [溯源记录](docs/PROVENANCE.md)
@@ -134,6 +134,19 @@ Windows Bash 自检：`dsh-ops ladder` 分别报告映像/祖先路径完整性�
 当前 `dsh-ops` 源码以 **MIT** 许可分发，见 [LICENSE](LICENSE)。`0.3.2` 之前的版本曾内置以 Apache-2.0 许可的 FastCtx 源码；该源码随后台组件一并移除，当前发行版不再包含任何 FastCtx 代码或二进制。FastCtx 的许可文本与上游声明保留在 `licenses/fastctx/`，历史归属见 [NOTICE](NOTICE)。
 
 Windows 随包 Niubash 及其 WinuxCmd、Git 等组件分别遵循上游许可证；原始许可证、NOTICE 与来源记录随完整载荷保留。Git Bash 仅保留为显式 legacy 后端与源码路径，不再默认下载其可选包。插件 MIT 许可不替代任何第三方许可；见 [NOTICE](NOTICE) 和[升级与卸载](docs/升级与卸载.md)。
+
+
+## 静海实验室
+
+ops团队组织库 [静海实验室](https://github.com/Tranquillitatis-Lab) 致力于做点好玩的事情
+
+| 项目                                                         | 介绍                                             |
+| ------------------------------------------------------------ | ------------------------------------------------ |
+| [ops-ga](https://github.com/Tranquillitatis-Lab/ops-ga) | 尝试使用传统机器学习算法对ops进行优化 |
+| [dsh-live-compact](https://github.com/Tranquillitatis-Lab/dsh-live-compact)                | 使用本地算法对部分输出进行去重，并在大部分benchmark获得了提高通过率和得分率的收益 |
+| [dsh-office-kit](https://github.com/dsh-office-kit)                | 可视化dsh办公套件 |
+| ...                                                          | ...                                              | ...                                    |
+
 
 ## 联动！
 

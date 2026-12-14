@@ -57,6 +57,7 @@ export interface MergedConfig {
   readonly minimal: FeatureState<ModeConfig>
   readonly standard: FeatureState<ModeConfig>
   readonly ptc: FeatureState<ModeConfig>
+  readonly 'ops-ptc': FeatureState<ModeConfig>
   readonly cordis: FeatureState<ModeConfig>
   readonly discovery: FeatureState<DiscoveryConfig>
   readonly 'download-guard': FeatureState<DownloadGuardConfig>
@@ -68,7 +69,7 @@ export interface MergedConfig {
 }
 
 const ENABLED_BY_DEFAULT: Readonly<Record<Feature, boolean>> = Object.freeze({
-  minimal: true, standard: true, ptc: true, cordis: true, discovery: true,
+  minimal: true, standard: true, ptc: true, 'ops-ptc': true, cordis: true, discovery: true,
   // The download guard is off until an operator names a downloader: mounting it
   // against an empty template would register a listener that can never act.
   'download-guard': false, resultCache: true, panel: false, tui: false, disk: true, other: false,
@@ -120,6 +121,9 @@ export function resolveMergedConfig(raw?: unknown): MergedConfig {
   }
   const globalRaw = object('global', input.global)
   for (const key of Object.keys(globalRaw)) {
+    // `forceDefaultOpsPtc` is a removed switch, not a typo: a profile saved while it
+    // existed keeps loading instead of failing on an unknown key.
+    if (key === 'forceDefaultOpsPtc') continue
     if (!['bash', 'hidePwsh', 'hideOfficialTools', 'dynamicTools'].includes(key)) throw new ConfigError(`unknown global key ${JSON.stringify(key)}`)
   }
   const normalized = Object.hasOwn(input, 'presets') && Object.values(object('presets', input.presets)).every(value =>
@@ -140,6 +144,7 @@ export function resolveMergedConfig(raw?: unknown): MergedConfig {
     minimal: modeState('minimal', input.minimal),
     standard: modeState('standard', input.standard),
     ptc: modeState('ptc', input.ptc),
+    'ops-ptc': modeState('ops-ptc', input['ops-ptc']),
     cordis: modeState('cordis', input.cordis),
     discovery: discoveryState(input.discovery),
     'download-guard': downloadGuardState(input['download-guard']),
@@ -227,6 +232,12 @@ export function effectiveMode(state: FeatureState<ModeConfig>, global: GlobalSwi
     hidePwsh: flag(raw, 'hidePwsh', state.config.hidePwsh) && global.hidePwsh && !pwsh7Link,
     hideOfficialTools: flag(raw, 'hideOfficialTools', true) && global.hideOfficialTools,
     dynamicTools: flag(raw, 'dynamicTools', true) && global.dynamicTools,
+    // Sign-off item 2 (docs/design-decisions-20261119.md), taken conservatively
+    // per #979 §4: the explicit full tier is its own opt-in and never overrides
+    // the bundle switch. While the switch is off the effective slice says
+    // on-demand, so the row keeps its legacy resident/alwaysLoaded surface; the
+    // saved choice stays untouched in state.raw and re-applies when switched on.
+    ...(raw.disclosurePolicy === 'full' && !global.dynamicTools ? { disclosurePolicy: 'on-demand' } : {}),
   }
 }
 
@@ -247,6 +258,12 @@ const MODE_SWITCHES: Record<string, Field> = {
 function modeSection(mode: ModeKey): Field {
   return { type: 'object', dict: { enabled: boolean('Apply this mode to its sessions.'),
     ...(mode === 'minimal' ? {} : { residentTools: boolean('Publish baseline file tools independently of dynamic loading.') }),
+    // Only the PTC rows own a disclosure tier; the key is volatile because the
+    // row page's disclosure card writes it, exactly like the executor card
+    // writes bashPath. Absent stays the on-demand default (#989).
+    ...(mode === 'ptc' || mode === 'ops-ptc'
+      ? { disclosurePolicy: editable('string', 'Optional explicit first-round disclosure tier selected on the row page.') }
+      : {}),
     bashPath: editable('string', 'Optional explicit Bash executable selected on the runtime page.'),
     ...MODE_SWITCHES } }
 }
@@ -279,7 +296,8 @@ export const Config = settingsConfig(hostConfig, {
     hideOfficialTools: boolean('Bundle switch: allow presets to hide the official file tools.'),
     dynamicTools: boolean('Bundle switch: allow presets to publish the discovery entry.'),
   } },
-  minimal: modeSection('minimal'), standard: modeSection('standard'), ptc: modeSection('ptc'), cordis: modeSection('cordis'),
+  minimal: modeSection('minimal'), standard: modeSection('standard'), ptc: modeSection('ptc'),
+  'ops-ptc': modeSection('ops-ptc'), cordis: modeSection('cordis'),
   // Only the switch is editable; capture limits, PTC pools, routing text, worker
   // paths and the credential fence stay YAML-only by design.
   panel: { type: 'object', dict: { enabled: boolean('Capture OPS activity for developer diagnosis.') } },

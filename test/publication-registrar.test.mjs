@@ -61,11 +61,109 @@ await test('revocation and new token cannot empower an old captured handle', asy
     assert.equal(tools.executable(name, a, captured.toolSet), undefined)
     assert.equal((await call(ctx, a, captured)).isError, true)
     const direct = await oldDefinition.execute({}, { agent: a, toolSet: captured.toolSet })
-    assert.equal(direct.error.code, 'PUBLICATION_DENIED')
+    assert.equal(direct.error.code, 'PUBLICATION_IDENTITY_MISMATCH')
+    assert.equal(direct.error.message, 'Publication definition is stale or is not admitted for this agent and tool set.')
+    assert.equal(direct.error.effectState, 'none')
     const fresh = await prepareStep(ctx, a); steps.push(fresh)
     assert.deepEqual((await call(ctx, a, fresh)).value, { source: 'new' })
     lease.dispose()
   } finally { steps.forEach(s => s.dispose()); await shutdown(ctx) }
+})
+
+await test('identity diagnostics reject missing context and unadmitted agents without dispatch', async () => {
+  const { ctx, tools } = await bootHost()
+  const steps = []
+  try {
+    const a = agentScope(ctx, 'admitted'), b = agentScope(ctx, 'unadmitted')
+    const lease = await acquire(ctx, undefined, name, canonical)
+    let calls = 0
+    lease.grant(grant(a, 'a', { dispatch: async () => { ++calls; return {} } }))
+    const step = await prepareStep(ctx, a); steps.push(step)
+    const definition = tools.get(name)
+    for (const exec of [{ toolSet: step.toolSet }, { agent: a }, { agent: b, toolSet: step.toolSet }]) {
+      const result = await definition.execute({}, exec)
+      assert.equal(result.status, 'rejected')
+      assert.equal(result.error.code, 'PUBLICATION_IDENTITY_MISMATCH')
+      assert.equal(result.error.message, 'Publication definition is stale or is not admitted for this agent and tool set.')
+      assert.equal(result.error.effectState, 'none')
+      assert.equal(result.error.retry, 'never')
+    }
+    assert.equal(calls, 0)
+    lease.dispose()
+  } finally { steps.forEach(step => step.dispose()); await shutdown(ctx) }
+})
+
+await test('grant diagnostics distinguish missing or conflicting dispatch from identity rejection', async () => {
+  const { ctx, tools } = await bootHost()
+  try {
+    const a = agentScope(ctx, 'owner'), b = agentScope(ctx, 'no-grant')
+    const lease = await acquire(ctx, undefined, name, canonical)
+    let calls = 0
+    lease.grant(grant(a, 'a', { dispatch: async () => { ++calls; return {} } }))
+    const check = async agent => {
+      const definition = tools.get(name)
+      // Isolate the grant boundary: real step resolution excludes these agents.
+      const toolSet = { view: () => new Map([[name, definition]]) }
+      const result = await definition.execute({}, { agent, toolSet })
+      assert.equal(result.status, 'rejected')
+      assert.equal(result.error.code, 'PUBLICATION_GRANT_UNAVAILABLE')
+      assert.equal(result.error.message, 'Publication has no eligible grant or has conflicting dispatch grants for this agent.')
+      assert.equal(result.error.effectState, 'none')
+      assert.equal(result.error.retry, 'never')
+    }
+    await check(b)
+    lease.grant(grant(b, 'not-entitled', { entitled: false }))
+    await check(b)
+    lease.grant(grant(a, 'conflict', { dispatch: async () => { ++calls; return {} } }))
+    await check(a)
+    assert.equal(calls, 0)
+    lease.dispose()
+  } finally { await shutdown(ctx) }
+})
+
+await test('no-entitled advisors answer in grant order; undefined or throwing ones do not mask later guidance', async () => {
+  const { ctx, tools } = await bootHost()
+  try {
+    const a = agentScope(ctx, 'advised')
+    const guidance = { status: 'error', error: { code: 'ADVISOR_GUIDANCE', effectState: 'none', retry: 'never',
+      message: 'point at the loader', nextAction: 'load the API first' } }
+    // One entry can hold several same-agent file grants (for example a PTC pool grant
+    // and a discovery pool grant for the same public name). Consultation must cover
+    // every grant in insertion order: an advisor that cannot help — by answering
+    // undefined or by throwing — must not mask a later grant's pointer with the
+    // generic retry-never denial (#968 review finding).
+    const lease = await acquire(ctx, undefined, name, canonical)
+    const consulted = []
+    const silent = () => { consulted.push('silent'); return undefined }
+    const broken = () => { consulted.push('broken'); throw new Error('advisor exploded') }
+    const guiding = () => { consulted.push('guiding'); return guidance }
+    lease.grant(grant(a, 'silent', { entitled: false, deferred: silent }))
+    lease.grant(grant(a, 'broken', { entitled: false, deferred: broken }))
+    lease.grant(grant(a, 'guiding', { entitled: false, deferred: guiding }))
+    const definition = tools.get(name) ?? tools.definitions().find(candidate => candidate.name === name)
+    assert.ok(definition, 'a lease whose grants are all not-entitled still registers')
+    const result = await definition.execute({}, { agent: a, toolSet: { view: () => new Map([[name, definition]]) } })
+    assert.deepEqual(result, guidance, 'the third advisor must answer instead of the generic denial')
+    assert.deepEqual(consulted, ['silent', 'broken', 'guiding'], 'every advisor is consulted once, in grant order')
+    // Control: the first advisor that answers wins; consultation never runs past it.
+    const ordered = await acquire(ctx, undefined, name + '-order', canonical)
+    const firstOutcome = { ...guidance, error: { ...guidance.error, code: 'FIRST_WINS' } }
+    let later = 0
+    ordered.grant(grant(a, 'answers-first', { entitled: false, deferred: () => firstOutcome }))
+    ordered.grant(grant(a, 'never-asked', { entitled: false, deferred: () => { ++later; return guidance } }))
+    const second = tools.get(name + '-order')
+    assert.deepEqual(await second.execute({}, { agent: a, toolSet: { view: () => new Map([[name + '-order', second]]) } }), firstOutcome)
+    assert.equal(later, 0, 'consultation stops at the first advisor that answers')
+    // Control: no advisor able to help keeps the honest generic denial.
+    const helpless = await acquire(ctx, undefined, name + '-silent', canonical)
+    helpless.grant(grant(a, 'cannot-help', { entitled: false, deferred: () => undefined }))
+    helpless.grant(grant(a, 'explodes', { entitled: false, deferred: () => { throw new Error('no guidance') } }))
+    const third = tools.get(name + '-silent')
+    const denied = await third.execute({}, { agent: a, toolSet: { view: () => new Map([[name + '-silent', third]]) } })
+    assert.equal(denied.status, 'rejected')
+    assert.equal(denied.error.code, 'PUBLICATION_GRANT_UNAVAILABLE')
+    lease.dispose(); ordered.dispose(); helpless.dispose()
+  } finally { await shutdown(ctx) }
 })
 
 await test('late ancestor source withdraws fallback synchronously and unload stays conservative', async () => {

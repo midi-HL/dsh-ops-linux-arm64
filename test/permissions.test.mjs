@@ -78,6 +78,19 @@ await test('the real worker behaves as the file-tool descriptions say (#44)', as
       // replace matches literal text: "a.b" does not match "axb".
       const replaced=await call('replace',{path:'a.txt',pattern:'a.b',replacement:'Z'})
       assert.equal(replaced.changed,1,JSON.stringify(replaced)); assert.equal(fs.readFileSync(path.join(root,'a.txt'),'utf8'),'Z axb\n')
+      // #734: dot directories are reachable only when the caller asks, and the
+      // plugin's own sidecars are never reachable at all.
+      fs.mkdirSync(path.join(root,'.github'),{recursive:true}); fs.mkdirSync(path.join(root,'.dsh-ops'),{recursive:true})
+      fs.writeFileSync(path.join(root,'.github','ci.md'),'needle\n')
+      fs.writeFileSync(path.join(root,'.dsh-ops','state.md'),'needle\n')
+      assert.deepEqual(names(await call('glob',{pattern:['**/*.md','!vendor/**']})),['sub/nested.md','top.md'])
+      assert.deepEqual(names(await call('glob',{pattern:['**/*.md','!vendor/**'],includeHidden:true})),['.github/ci.md','sub/nested.md','top.md'])
+      assert.deepEqual(names(await call('grep',{pattern:'needle',glob:['**/*.md','!vendor/**'],outputMode:'files_with_matches',includeHidden:true})),['.github/ci.md','sub/nested.md','top.md'])
+      // The sidecar stays invisible under both settings, for both tools.
+      for (const includeHidden of [false,true]) {
+        assert.deepEqual(names(await call('glob',{pattern:['**/*','!vendor/**'],includeHidden})).filter(n=>n.startsWith('.dsh-ops')),[])
+        assert.deepEqual(names(await call('grep',{pattern:'needle',glob:['**/*','!vendor/**'],outputMode:'files_with_matches',includeHidden})).filter(n=>n.startsWith('.dsh-ops')),[])
+      }
     } finally { await shutdown(ctx) }
   })
 })
@@ -328,9 +341,10 @@ await test('owned Modify-only workspace starts real DSH sandbox; three modes and
       assert.equal(placeholders.status,'completed',JSON.stringify(placeholders))
       const badEncoding=await fileCall(ctx,worker,'inspect_local_file',{path:path.join(outside,'keep.txt'),encoding:'gbk'},exec,exec.signal)
       assert.notEqual(badEncoding.status,'completed',JSON.stringify(badEncoding))
-      assert.equal(badEncoding.error.code,'ERR_INVALID_ENCODING',JSON.stringify(badEncoding))
+      assert.equal(badEncoding.error.code,'INVALID_ARGUMENT',JSON.stringify(badEncoding))
       assert.equal(badEncoding.error.effectState,'none')
-      assert.match(badEncoding.error.nextAction,/document\/binary.*view=hex/)
+      assert.match(badEncoding.error.message,/`encoding`/)
+      assert.doesNotMatch(badEncoding.error.nextAction,/document\/binary.*view=hex/)
       const replaced=await fileCall(ctx,worker,'replace',{path:'data.txt',pattern:'before',replacement:'after'},exec,exec.signal)
       assert.equal(replaced.changed,1,JSON.stringify(replaced))
       const batch=await ptcCall(ctx,worker,'batch',{root,action:'run',operations:[{op:'copy',path:'data.txt',to:'copy.txt'}]},exec,exec.signal)
@@ -412,6 +426,7 @@ await test('owned Modify-only workspace starts real DSH sandbox; three modes and
       assert.equal(completion.denied.restriction.code,'EXECUTION_RESTRICTED')
       assert.ok(!fs.existsSync(path.join(outside,'ptc-outside.txt')))
       assert.doesNotMatch(ptcText,/3221225794|EXECUTOR_UNAVAILABLE|fatal error/)
+      await ctx.get('ptcRuntime').release(agent)
       agent.session.mode='read-only'
       const downgrade=await executeCall(ctx, {...request,callId:'ptc-bash-downgrade',arguments:{description:'Verify PTC permission downgrade',code:`return await tools.ops_bash({description:"Check programmatic Bash permissions",command:"printf blocked > ptc-readonly.txt",workdir:${JSON.stringify(root)},timeoutMs:10000});`}})
       assert.notEqual(downgrade.isError,true,JSON.stringify(downgrade))

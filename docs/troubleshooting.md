@@ -11,6 +11,10 @@ collect [runtime evidence](windows-runtime-evidence.md) before assigning a cause
 
 ---
 
+## Bash disappears or registration repeats during session changes
+
+Session Bash publication is per agent and generation-aware. Overlapping consumers no longer register the same name twice, a queued registration updates the entry only when it settles, and one failed generation is reported once rather than retried in a synchronous storm. A `turn/start` event re-asserts the current authority, so an interrupted turn cannot leave `ops_bash` missing until an unrelated asynchronous event happens to arrive. If a name conflict is reported, capture that single warning and the following turn boundary rather than restarting the host repeatedly (#579, #842, #873).
+
 ## Installation and payloads
 
 ### `bash-win32-x64` is missing under `node_modules/@dsh-ops/`
@@ -83,6 +87,10 @@ Long scripts, heredocs and multi-layer quotes and backslashes make the model esc
 
 A key the `ops_bash` schema does not declare is refused before execution, and the error names both the unknown keys and the accepted ones. This is deliberate — nothing is silently ignored.
 
+### The model calls `bash` instead of `ops_bash`
+
+This package publishes exactly one shell tool, named `ops_bash`; there is no `bash` alias. The tool table is assembled by the host from the names this package declares once (`publicToolName` in `src/policy.ts`), and a misnamed call never reaches this package: the host answers with its own unknown-tool message, so any did-you-mean correction also belongs to the host, not here. Point the model back to the real name — the tool table and the prompt both spell `ops_bash` — instead of expecting a silent alias.
+
 ### Bash script files, PATH precedence and empty input
 
 `script_path` always selects a Bash script; the extension does not select an
@@ -109,6 +117,28 @@ What to do:
 - Or switch the session to `danger-full-access`, where `bashPath` runs directly.
 - Check with the profile's own copy: `node "<profile>\node_modules\dsh-ops\bin\dsh-ops.mjs" ladder --config <file>` reports `restricted: yes/no` for the resolved bash.
 
+### A full-access `ops_bash` child seems to keep the restricted Low token
+
+The session mode projects straight through in full access: the selected payload
+spawns without `sandbox.confine`, a plain `bashPath` runs directly, and the child
+carries the session's own token. Compare the tokens from the same caller before
+assigning a cause (#581):
+
+```console
+MSYS2_ARG_CONV_EXCL='*' /c/Windows/System32/whoami.exe /groups
+```
+
+The `Mandatory Label` line is the child's integrity level: `S-1-16-4096` is Low,
+`S-1-16-8192` Medium, and an elevated caller reports higher. A confined-mode child
+is expected to differ from the host shell; a full-access child must match the
+session's own level. A full-access child that still reports Low is a host
+token-construction difference, not a dsh-ops setting: collect both `whoami.exe
+/groups` outputs, the DSH core, OPS and Bash payload versions, and the exact
+executable paths, and report them with the [runtime evidence
+guide](windows-runtime-evidence.md). The plugin-side projection is guarded by
+`test/shells-full-access-confinement.test.mjs`, which fails if a full-access
+call ever routes through `confinedBash` or `sandbox.confine`.
+
 ### Restricted Bash is still preparing, or its last preparation was interrupted
 
 Symptom, in a read-only or workspace-write session: an `EXECUTOR_UNAVAILABLE` whose second segment names a stage, for example `EXECUTOR_UNAVAILABLE: bash-staging-failed: …`, `bash-generation-quarantine-failed: …` or `bash-lifecycle-lock-busy: …`.
@@ -122,46 +152,122 @@ Restricted calls run the pinned Bash from a private, verified copy under `<DSH_H
 
 An interrupted staging leaves a `stage-*` directory in the cache. Confined calls reclaim copies older than one hour automatically (the reported reclaimable bytes include them), `clean-cache --yes --all-hosts-stopped` removes all of them, and deleting them by hand while no confined shell is running is equally safe.
 
-### Windows Bash staging is slow, antivirus scans it, or the payload looks read-only
+### Windows Niubash preparation is slow or old execution trees remain
 
-Each Windows `ops_bash` call now clones the verified Niubash payload by hardlink below
-`%TEMP%\dsh-ops-niu-exec-*` and seals the shared inodes read-only for the duration of the command.
-No payload data is copied, so the clone costs metadata only; the pre-spawn check compares the path
-set, sizes, directory set, read-only seal and stable file identities instead of re-hashing 1.85 GiB per call.
-Shared inode link counts are not invariants: other calls or hosts can add/remove aliases; private copies
-and the execution receipt still enforce their recorded counts.
-The execution receipt `execution-provenance.json` in that tree records `mode` (`hardlink` or
-`copy`), the source manifest digest and the seal level.
+Payload bytes are hashed against the frozen manifest once, where they enter the machine: the
+package build and `dsh-ops provision-shells --bash`. Selecting Niubash (mount, the settings page,
+`ops_status`) only checks that every pinned file is present with its pinned size; it reads no
+contents and writes nothing. The first Bash call in a process prepares one runtime per manifest
+hash at `<DSH_HOME>/dsh-ops/shells/niubash-prepared/<manifest hash>`, asynchronously: it copies the
+payload without source hardlinks, materializes the command faces and six startup directories, and
+publishes the completed tree with an atomic sibling rename. Later calls check only that the
+prepared `niu.exe` still exists; they do not clone, hash, seal, write an execution receipt or
+dispose a per-call tree. Files the shell writes into its state directories are never inspected.
 
-- If a scanner is unhappy with the temporary directory, set `DSH_OPS_EXEC_ROOT` to an allow-listed
-  directory or to the payload's own volume. The root must not be inside the payload; its physical
-  path is resolved, so a junction/symlink cannot hide it. Cross-volume roots, ReFS, a filesystem
-  that refuses hardlinks, or an ACL/permission refusal trigger the whole-tree copy fallback; the
-  receipt records `"mode": "copy"`, `cloneFallbackCode` (`EXDEV`, `EPERM`, …) and
-  `cloneDiagnostics` with the first failed `link`, so a slow path is diagnosable instead of silent.
-- In 0.5.1, parallel clones could trigger `link count mismatch` without any payload corruption.
-  Upgrade to 0.5.2 or later; retrying or clearing caches cannot fix that race. Identity, size, seal
-  and receipt failures still fail closed; restore the pinned payload after investigating.
-- To remove leftovers, stop **every OPS host and Bash job**, then run the installed package's CLI
-  with the same `DSH_HOME` and `DSH_OPS_EXEC_ROOT`: `dsh-ops cache status --kind exec-tree`, followed
-  by `dsh-ops cache reclaim --kind exec-tree --all-hosts-stopped --yes`. This discovers temporary,
-  configured and default same-volume roots, validates ownership, and unseals verified trees before
-  deleting. Unknown/partial trees stay untouched. Do not recursively delete a wildcard by name,
-  or remove trees while calls are running. Reclamation does not reinstall a corrupt source.
-- The settings page can explicitly save `D:\Git\bin\bash.exe` (the missing editable field in 0.5.1
-  is fixed). This is not a generic restricted-mode workaround: only the pinned compatible MSYS
-  build can run restricted; an arbitrary Git Bash remains rejected rather than run unconfined.
-- While a command runs, the payload files are read-only (the Windows READONLY attribute plus a
-  deny-write/deny-delete ACL) and `winuxcmd.exe` with all argv0 faces share one inode. Disposal,
-  `provision-shells --force`, upgrade and `uninstall` unseal first.
-- Concurrency is scoped to **one DSH host process**. Within that process, calls that share a payload
-  defer their unseal and removal until the last live tree is released, so a finishing call cannot
-  hand a writable window to a running sibling. **Separate host processes sharing the same payload
-  are not coordinated**: while one host disposes and unseals, another host's running execution tree
-  can lose the read-only seal until that host's next clone/verification. This is a robustness
-  boundary, not a security boundary against administrators: a privileged process that can rewrite
-  ACLs or clear READONLY can still write through the hardlinks.
-- `NIUBASH_VERIFY=deep` restores the full per-call re-hash of the source payload and the clone.
+The prepared runtime must be **outside the session workspace** in confined sessions. Read-only and
+workspace-write modes check that boundary on every call and still use the host's subprocess service
+and sandbox `confine`; the host denies writes to both the source and prepared payload outside the
+workspace. Full-access mode keeps its normal host policy and runs a prepared root inside the
+workspace — the default `~/.dsh` under a home workspace — instead of refusing it, because it is
+not a separate security boundary against the account or an administrator (#870).
+
+- On first preparation only, Windows scanner/indexer handles can delay the atomic publication
+  rename. Only `EPERM`/`EACCES`/`EBUSY` rename refusals are backed off, asynchronously, for up to 10 seconds;
+  a persistent failure names the rename in `EXECUTOR_UNAVAILABLE`. Commands are never retried.
+- For confined sessions, put `DSH_HOME` outside the workspace before starting DSH. A workspace
+  containing the prepared runtime is refused in read-only and workspace-write modes rather than
+  silently moving the runtime or running without confinement; full access runs it where it is.
+- `DSH_OPS_EXEC_ROOT` and `NIUBASH_VERIFY=deep` are deprecated and ignored for new calls. Antivirus
+  allow-list rules should target the fixed prepared location, not a per-call temporary directory.
+- For leftovers from older releases, stop **every OPS host and Bash job**, then use the installed
+  package's CLI with the original `DSH_HOME` and, if set, `DSH_OPS_EXEC_ROOT`:
+  `dsh-ops cache status --kind exec-tree`, then
+  `dsh-ops cache reclaim --kind exec-tree --all-hosts-stopped --yes`.
+  `DSH_OPS_EXEC_ROOT` remains relevant only for discovering those legacy trees. Reclamation clears
+  legacy seals before deletion and does not reinstall a corrupt source. Do not recursively delete
+  trees by wildcard or remove them while jobs are running.
+- The first successful preparation in a process retires obsolete prepared versions, broken/retired leftovers, and staging
+  leftovers of its own hash only. Other hashes' staging directories may still be building and are
+  left for offline `cache reclaim --kind exec-tree --all-hosts-stopped --yes`.
+  Each matching sibling is renamed once to `.retired-<uuid>` before best-effort deletion; a
+  sibling already named `.retired-` is out of use and is removed where it is, so two hosts
+  cleaning up at once never split one tree across two names. On Windows an in-use version whose rename is refused stays for the next
+  host start; cleanup does not retry or fail the selected runtime. Unrelated names and links are
+  untouched. The same `cache status/reclaim --kind exec-tree` commands include these leftovers
+  while always excluding the current plain manifest hash.
+- Profiles sharing one `DSH_HOME` can run dsh-ops versions with different Niubash pins. Starting
+  one can retire the other's prepared version between commands. The other profile's next call
+  re-prepares its selected pin once from its selected payload and continues through normal host
+  confinement. This recovery does not retire anything belonging to another pin, so both versions
+  can continue; ordinary calls still do no deployment work.
+- If a prepared version is missing a pinned file, face or state directory, or a file has the wrong
+  size, preparation moves it to a `.broken-<random>` sibling and makes one fresh preparation from
+  the selected payload. Removal of the broken sibling is best-effort. If repair fails, the error
+  reports both causes; there is no rebuild loop. To force a rebuild after suspected byte damage,
+  stop every host and delete the prepared directory.
+- A missing or corrupt source needs the complete pinned payload restored. Repeated calls or
+  switching sessions do not repair it. Selecting an arbitrary Git Bash is not a restricted-mode
+  workaround: only a compatible pinned MSYS build may run restricted, never an unconfined fallback.
+
+### `niu`-Git hooks fail with `#!/usr/bin/env sh` while `#!/bin/sh` works
+
+Symptom: a repository hook installed through the niu-Git command — for example a
+husky v9 hook — fails when its shebang is `#!/usr/bin/env sh`, while the same
+script with `#!/bin/sh` runs. The observed pair is the diagnosis. The likely
+mechanism — the `env sh` lookup resolving through the payload's own interpreter
+machinery instead of the direct `sh` face — is an upstream inference this
+repository has not verified inside the niu-Git binary tree (#958).
+
+What to do:
+
+- Confirm the pair from the same hook file: only the shebang differs, and the
+  `#!/bin/sh` form succeeds.
+- Rewrite the affected hooks to `#!/bin/sh`; husky hooks are plain shell
+  scripts, so the shebang is the whole change.
+- Report the payload version and both hook texts to the payload maintainers;
+  they can confirm or correct the interpreter-resolution attribution
+  (unresolved-upstream).
+
+### `ops_bash` flashes a console window on Windows 10 with Windows Terminal
+
+Symptom: every `ops_bash` call briefly flashes a black console window when
+Windows Terminal is the system's default terminal application on Windows 10.
+What is observed is the comparison, not the mechanism: switch the default back
+to the Windows Console Host and see whether the flashing stops. The likely
+mechanism — niubash being a console-subsystem binary launched without an
+interactive parent, so each call asks for a console host and the Windows-10
+terminal hand-off re-creates a visible console — is an upstream inference this
+repository has not verified; no dsh-ops setting controls console hosting, and
+the shipped binary cannot be patched here (#828).
+
+What to do:
+
+- Verify the default terminal setting (Settings → For developers → Terminal)
+  and compare the flashing with the default switched back to the Windows
+  Console Host; that observation pair is the diagnosis.
+- A hidden-console niubash build is upstream payload work (unresolved-upstream).
+
+### Antivirus quarantined `niu.exe` from the payload
+
+Symptom: selection reports `EXECUTOR_UNAVAILABLE ... Incomplete Niubash payload:
+niu.exe` while every other pinned file is intact — only `niu.exe` is missing
+(#771). Preparation copies each pinned member verbatim, so a preparation that
+stops at one executable is not a dsh-ops bug: the matching Defender or ESET
+event is the security product quarantining that executable. This is an external
+event; no repository change can prevent it, and the diagnostic naming the
+missing member landed with #844.
+
+What to do:
+
+- Collect the matching event before restoring: Defender
+  `Get-MpThreat` / `Get-MpThreatDetection` (or the ESET detection log) with its
+  timestamp, action and the exact file path.
+- Restore the complete pinned tree with `dsh-ops provision-shells --bash`, which
+  re-verifies every member.
+- An allow-list rule, if you choose one, targets the fixed prepared location —
+  never disable protection or broadly trust the payload tree.
+- If tampering is suspected, hash the restored `niu.exe` and compare it with the
+  receipt.
 
 ### A second restricted Bash fails while another Bash is still running
 
@@ -268,6 +374,10 @@ The `dsh-ops/background` component and its FastCtx-backed tools (`ops_run`, `ops
 Before the first restricted `run_code` / `pwsh` / `bash` / `ops_bash` call in a workspace-write session, dsh-ops accepts an existing effective `WRITE_OWNER` grant as-is, whatever the root's owner, or gives the workspace root a directory-only `WRITE_OWNER` ACE; either way the host sandbox gets the grant it needs. When an ACE is added, the original DACL is backed up to `<DSH_HOME>/dsh-ops/acl-backups/` first. Later calls take a fast `ready` path.
 
 This step runs the package's own `bin/prepare-workspace.ps1` with Windows PowerShell 5.1 **as the current user, before sandbox confinement applies**, only on Windows in workspace-write mode, and changes only the workspace root's own DACL. Read-only and danger-full-access sessions skip it.
+
+A folder that is already ready answers without any reparse-point inspection, so a OneDrive placeholder root passes the fast path (#744). The reparse check runs only on the branch that must add the ACE: the proven cloud-files family — the exact 0x9000?01A shape (`IO_REPARSE_TAG_CLOUD`, `CLOUD_ROOT`, `CLOUD_ON_DEMAND`) — keeps a real directory entry behind the point and is allowed through, while the rest of Microsoft's 0x90000000-0x9FFFFFFF band is unproven and fails closed exactly like every other tag — mount point, symlink, unknown or unreadable — with the tag named.
+
+Both Microsoft-fixed WSL redirector prefixes (`\\wsl.localhost\…` and `\\wsl$\…`) answer `ready` after the existence and container validation and before any NTFS inspection, because the 9P filesystem behind them exposes no security descriptor at all and `Get-Acl` there used to abort every workspace-write call (#669). This is a prefix decision, not a catch: a missing path still fails, and on any other path a real ACL error still fails closed.
 
 The message names the cause:
 

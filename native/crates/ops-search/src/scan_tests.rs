@@ -28,6 +28,85 @@ fn fixture() -> (PathBuf, Request) {
     (root, request)
 }
 
+#[test]
+fn partial_directory_scan_reports_budget_and_bounded_gap_examples() {
+    let (root, request) = fixture();
+    for name in ["d1", "d2", "d3"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let mut scan = Scan::new();
+    scan.max_depth = 0;
+    scan.include_directories = true;
+    let mut paths = Vec::new();
+    scan.walk(&root, &["**".into()], &request, |path, _, _| {
+        paths.push(path.to_owned());
+        Ok(())
+    })
+    .unwrap();
+    let output = report(&paths, scan, &request, 0, 100);
+    assert_eq!(output["scanComplete"], false);
+    assert_eq!(output["scannedFiles"], 3);
+    assert_eq!(output["matchedObserved"], 6);
+    assert_eq!(output["skipReasons"]["depth-limit"], 3);
+    assert!(output.get("continuation").is_none());
+    assert!(output.get("matchedTotal").is_none());
+    let action = output["nextAction"].as_str().unwrap();
+    let (_, samples) = action.split_once("Gap examples: ").unwrap();
+    let samples: Value = serde_json::from_str(samples).unwrap();
+    // Compare complete entries: a random fixture ancestor may itself contain "d3".
+    assert_eq!(
+        samples,
+        json!([
+            {"code":"depth-limit","path":root.join("d1")},
+            {"code":"depth-limit","path":root.join("d2")},
+        ])
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn io_gap_examples_preserve_stable_codes_without_changing_reason_counts() {
+    let mut scan = Scan::new();
+    scan.skip_io(
+        "unreadable-entry",
+        Path::new("denied"),
+        true,
+        &std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+    );
+    #[cfg(windows)]
+    let long_path = 206;
+    #[cfg(target_os = "linux")]
+    let long_path = 36;
+    #[cfg(target_os = "macos")]
+    let long_path = 63;
+    scan.skip_io(
+        "unreadable-entry",
+        Path::new("long"),
+        true,
+        &std::io::Error::from_raw_os_error(long_path),
+    );
+    assert_eq!(scan.reasons["unreadable-entry"], 2);
+    assert_eq!(scan.gap_examples[0]["code"], "EACCES");
+    assert_eq!(scan.gap_examples[1]["code"], "ENAMETOOLONG");
+}
+
+// Linux filesystems accept arbitrary name bytes; APFS rejects this fixture at creation.
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_non_utf8_directory_names_are_reported_as_gaps() {
+    use std::os::unix::ffi::OsStrExt;
+    let (root, request) = fixture();
+    fs::create_dir(root.join(std::ffi::OsStr::from_bytes(b"bad-\xff"))).unwrap();
+    let mut scan = Scan::new();
+    scan.include_directories = true;
+    scan.walk(&root, &["*".into()], &request, |_, _, _| Ok(()))
+        .unwrap();
+    assert!(!scan.complete());
+    assert_eq!(scan.reasons["non-utf8-path"], 1);
+    assert_eq!(scan.gap_examples[0]["path"], json!(root));
+    fs::remove_dir_all(root).unwrap();
+}
+
 /// Builds a relative path with the host separator, so a verbatim Windows
 /// fixture root never receives a forward slash inside a file name.
 fn rel_path(rel: &str) -> PathBuf {
@@ -177,6 +256,7 @@ fn file_entry_time_and_io_limits_never_claim_a_complete_scan() {
     assert_eq!(scan.scanned, 2);
     assert!(!scan.complete());
     assert_eq!(scan.stopped, Some(TruncatedBy::ScanBudget));
+    assert_eq!(scan.reasons["file-limit"], 1);
     let report = finish(
         scan,
         Cursor::new(&request, 0, None).unwrap(),
@@ -189,8 +269,16 @@ fn file_entry_time_and_io_limits_never_claim_a_complete_scan() {
     assert_eq!(report["scanComplete"], false);
     assert!(report.get("matchedTotal").is_none());
     assert_eq!(report["truncatedBy"], "scan-budget");
+    assert_eq!(report["skipReasons"]["file-limit"], 1);
     assert!(report.get("continuation").is_none());
     assert!(report["nextAction"].as_str().unwrap().contains("Narrow"));
+    let indexed_source = source(&root, &["a", "b", "c"]);
+    let mut indexed = Scan::new();
+    indexed.max_files = 2;
+    indexed
+        .walk_indexed(&root, &indexed_source, &[], &request, |_, _, _| Ok(()))
+        .unwrap();
+    assert_eq!(indexed.reasons["file-limit"], 1);
     let mut scan = Scan::new();
     scan.entries = MAX_WALK_ENTRIES;
     scan.walk(&root, &[], &request, |_, _, _| {
@@ -199,6 +287,7 @@ fn file_entry_time_and_io_limits_never_claim_a_complete_scan() {
     .unwrap();
     assert!(!scan.complete());
     assert_eq!(scan.stopped, Some(TruncatedBy::ScanBudget));
+    assert_eq!(scan.reasons["entry-limit"], 1);
     let mut scan = Scan::new();
     scan.timeout = Duration::ZERO;
     scan.walk(&root, &[], &request, |_, _, _| {
@@ -212,6 +301,43 @@ fn file_entry_time_and_io_limits_never_claim_a_complete_scan() {
     assert!(scan.read(&root.join("a")).is_none());
     assert!(!scan.complete());
     assert_eq!(scan.stopped, Some(TruncatedBy::ScanBudget));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn depth_limit_skips_only_the_subtree_and_preserves_later_siblings() {
+    let (root, request) = fixture();
+    fs::create_dir_all(root.join("a-deep/child")).unwrap();
+    fs::write(root.join("a-deep/child/leaf"), "must not appear").unwrap();
+    fs::create_dir(root.join("z-sibling")).unwrap();
+    fs::write(root.join("z-sibling/after"), "hit").unwrap();
+    fs::write(root.join("zz-later"), "hit").unwrap();
+    let mut scan = Scan::new();
+    scan.max_depth = 1;
+    let mut paths = Vec::new();
+    scan.walk(&root, &[], &request, |path, _, _| {
+        paths.push(path.to_path_buf());
+        Ok(())
+    })
+    .unwrap();
+    let relative: Vec<String> = paths
+        .iter()
+        .map(|path| {
+            path.strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert!(relative.contains(&"z-sibling/after".into()));
+    assert!(relative.contains(&"zz-later".into()));
+    assert!(!relative.iter().any(|path| path.ends_with("leaf")));
+    assert_eq!(scan.reasons["depth-limit"], 1);
+    assert_eq!(scan.stopped, None);
+    assert!(!scan.complete());
+    let output = report(&paths, scan, &request, 0, 100);
+    assert_eq!(output["scanComplete"], false);
+    assert_eq!(output["skipReasons"]["depth-limit"], 1);
     fs::remove_dir_all(root).unwrap();
 }
 
